@@ -1,0 +1,23 @@
+[defaults]
+docker_context = "default"
+image = "agy-base:latest"
+agy_binary = "~/.local/bin/agy"
+llmyard_home = "~/.llmyard"
+state_dir = "~/.agy-fleet"
+cpus = 2
+memory = "4g"
+
+[repos.example]
+url = "git@github.com:org/example.git"
+# image = "agy-base:latest"
+
+[slots.a1]
+# Orchestrator mode: assign a host git worktree via `agy-fleet assign a1 ~/worktrees/example/feat-1`
+# worktree = "~/worktrees/example/feat-1"
+git_identity = "agy-a1 <agy-a1@users.noreply.github.com>"
+
+[slots.a2]
+# Standalone mode: assign a repo + branch via `agy-fleet assign a2 --repo example --branch feat-2`
+# repo = "example"
+# branch = "feat-2"
+git_identity = "agy-a2 <agy-a2@users.noreply.github.com>"

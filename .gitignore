@@ -1,0 +1,7 @@
+fleet.toml
+compose.yaml
+.env
+secrets/
+__pycache__/
+*.pyc
+.pytest_cache/

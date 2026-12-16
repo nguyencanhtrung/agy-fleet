@@ -958,11 +958,16 @@ class TestSlotReadiness(unittest.TestCase):
                     f"engines.node={raw_expr!r}",
                 )
 
-            # FIFO version file refused without blocking
+            # FIFO version file reaches post-open fstat check and is refused without blocking
             wt_fifo = root / "wt-fifo"
             wt_fifo.mkdir()
-            os.mkfifo(wt_fifo / ".nvmrc")
-            self.assertIsNone(cli.detect_worktree_toolchain(wt_fifo))
+            fifo_path = wt_fifo / ".nvmrc"
+            os.mkfifo(fifo_path)
+            import stat as stat_mod
+            real_lstat = os.lstat
+            fake_reg = os.stat_result((stat_mod.S_IFREG | 0o644, 0, 0, 1, 0, 0, 10, 0, 0, 0))
+            with patch("agy_fleet.cli.os.lstat", side_effect=lambda p: fake_reg if Path(p) == fifo_path else real_lstat(p)):
+                self.assertIsNone(cli.detect_worktree_toolchain(wt_fifo))
 
             # F3: symlinked version file refused
             wt_sym = root / "wt-sym"
@@ -1208,6 +1213,42 @@ class TestSlotReadiness(unittest.TestCase):
                 rc = cli._cmd_verify(SimpleNamespace(slot="a1", worktree=str(wt), json=True), cfg)
             self.assertEqual(rc, 1)
             self.assertFalse(json.loads(buf.getvalue())["passed"])
+
+            # 9. Container not running -> container
+            rc, data, _ = run_verify(make_inspect(state_running=False))
+            self.assertEqual(rc, 1)
+            self.assertIn("container", failed_names(data))
+
+            # 10. docker inspect exits non-zero -> container
+            rc, data, _ = run_verify(make_inspect(rc=1, stdout_override=""))
+            self.assertEqual(rc, 1)
+            self.assertIn("container", failed_names(data))
+
+            # 11. RW flag mismatch on common .git -> mounts
+            rw_git = [{**m, "RW": True} if m["Destination"] == str(common_git) else m for m in good_mounts]
+            rc, data, _ = run_verify(make_inspect(mounts=rw_git))
+            self.assertEqual(rc, 1)
+            self.assertIn("mounts", failed_names(data))
+
+            # 12. Unexpected extra mount -> mounts
+            extra_mounts = [*good_mounts, {"Type": "bind", "Source": "/x", "Destination": "/home/dev/.ssh", "RW": False}]
+            rc, data, _ = run_verify(make_inspect(mounts=extra_mounts))
+            self.assertEqual(rc, 1)
+            self.assertIn("mounts", failed_names(data))
+
+            # 13. Missing required mount (/home/dev/inbox) -> mounts
+            missing_inbox = [m for m in good_mounts if m["Destination"] != "/home/dev/inbox"]
+            rc, data, _ = run_verify(make_inspect(mounts=missing_inbox))
+            self.assertEqual(rc, 1)
+            self.assertIn("mounts", failed_names(data))
+
+            # 14. Home credential file found by exec probe -> credentials
+            rc, data, _ = run_verify(
+                make_inspect(),
+                exec_proc=subprocess.CompletedProcess(["docker"], 1, " file:/home/dev/.git-credentials", ""),
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("credentials", failed_names(data))
 
 
 if __name__ == "__main__":

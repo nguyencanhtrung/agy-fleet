@@ -236,14 +236,19 @@ def _read_regular_text(path: Path, max_bytes: int) -> str | None:
         return None
     try:
         fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode):
-            print(f"Warning: ignoring non-regular {path.name}", file=sys.stderr)
-            os.close(fd)
-            return None
-        if fst.st_size > max_bytes:
-            print(f"Warning: ignoring oversized {path.name}", file=sys.stderr)
-            os.close(fd)
-            return None
+    except OSError:
+        os.close(fd)
+        print(f"Warning: unable to stat {path.name}", file=sys.stderr)
+        return None
+    if not stat.S_ISREG(fst.st_mode):
+        print(f"Warning: ignoring non-regular {path.name}", file=sys.stderr)
+        os.close(fd)
+        return None
+    if fst.st_size > max_bytes:
+        print(f"Warning: ignoring oversized {path.name}", file=sys.stderr)
+        os.close(fd)
+        return None
+    try:
         with os.fdopen(fd, "rb") as f:
             raw = f.read(max_bytes + 1)
     except OSError:

@@ -53,8 +53,7 @@ agy-fleet usage
 agy-fleet sync-llmtop
 
 # 4. Detach worktree before removing it after merge
-agy-fleet unassign a1
-git worktree remove ~/worktrees/my-repo/feat-issue-1
+agy-fleet unassign a1 --expect-worktree ~/worktrees/my-repo/feat-issue-1 && git worktree remove ~/worktrees/my-repo/feat-issue-1
 ```
 
 ## Integrating with Agents / Orchestrators
@@ -68,7 +67,7 @@ git worktree remove ~/worktrees/my-repo/feat-issue-1
 - Create a host git worktree and bind it to the slot: `agy-fleet assign <slot> <worktree-path>`.
 - Launch agents via `agy-fleet run <slot> -- <agy-args...>` (`--mode accept-edits` for coder, `--mode plan` for reviewer).
 - Record `agy-fleet usage <slot>` before/after each round, and run `agy-fleet sync-llmtop` when done.
-- Always run `agy-fleet unassign <slot>` before `git worktree remove`.
+- Always run `agy-fleet unassign <slot> --expect-worktree <worktree-path>` before `git worktree remove`.
 ```
 
 3. *(Optional)* Wrap the command table below and the snippet above into a shared skill (e.g. `~/.agents/skills/agy-fleet/SKILL.md`) for reuse across repositories.
@@ -90,9 +89,9 @@ agy-fleet shell a1
 | `build [--no-cache]` | Rebuild `agy-base` image |
 | `up [slot]` / `down [slot]` | Start or stop all (or one) slot containers |
 | `login <slot>` / `logout <slot>` | Run `agy login --no-browser` or `agy logout` in slot |
-| `assign <slot> <worktree>` | Mount host worktree (`:rw`, `.git` pointer `:ro`, common `.git` `:ro`) |
+| `assign <slot> <worktree> [--force]` | Mount host linked worktree (`:rw`, `.git` pointer `:ro`, common `.git` `:ro`) |
 | `assign <slot> --repo <r> [--branch <b>]` | Clone/checkout repo in standalone `/work` volume |
-| `unassign <slot>` | Remove worktree/repo mount from slot |
+| `unassign <slot> [--expect-worktree <wt>]` | Remove worktree/repo mount from slot |
 | `run <slot> [-- <agy-args...>]` | Execute `agy` in slot (auto TTY / non-TTY) |
 | `shell <slot>` | Open interactive bash in slot `working_dir` |
 | `status [--json]` | Show container state, login status, target, and `llmyard` mount |
@@ -104,5 +103,5 @@ agy-fleet shell a1
 ## Security & Known Limits
 
 - **Nested `.git` directories:** Read-only mounts protect the root `.git` pointer and common `.git` dir, not a nested `subdir/.git` created inside the `:rw` worktree. Inspect or remove nested `.git` dirs (`find . -mindepth 2 -name .git`) before running host `git` inside subdirectories.
-- **`git worktree repair`:** If the host replaces `<worktree>/.git` while a container is running, re-run `agy-fleet assign <slot> <worktree>` to refresh the file bind mount.
+- **`git worktree repair`:** If the host replaces `<worktree>/.git` while a container is running, re-run `agy-fleet assign <slot> <worktree> --force` to refresh the file bind mount.
 - **Fleet namespacing:** Volumes, containers, and state dirs are prefixed by `agy-fleet-<hash>` per `fleet.toml` path so separate fleets never collide.

@@ -8,6 +8,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from .config import fleet_lock
+
 
 def _has_symlink_component(base: Path, target: Path) -> bool:
     """Return True if base or any component from base down to target is a symlink."""
@@ -115,53 +117,55 @@ def sync_llmtop_transcripts(
     manifest_path = state_dir / "llmtop-synced.json"
     if manifest_path.is_symlink():
         raise ValueError(f"Manifest path cannot be a symlink: {manifest_path}")
-    manifest = _load_manifest(manifest_path)
 
-    for slot in slots:
-        brain_root = state_dir / "slots" / slot / "antigravity-cli" / "brain"
-        if _has_symlink_component(state_dir, brain_root) or not brain_root.is_dir():
-            continue
-        slots_scanned += 1
-        for entry in brain_root.iterdir():
-            if not entry.is_dir() or entry.is_symlink():
-                continue
-            src = entry / ".system_generated" / "logs" / "transcript.jsonl"
-            if not _is_safe_regular_file(state_dir, src):
-                continue
+    with fleet_lock(state_dir / ".fleet.lock"):
+        manifest = _load_manifest(manifest_path)
 
-            uuid = entry.name
-            dst = (
-                target_agy_dir
-                / "brain"
-                / uuid
-                / ".system_generated"
-                / "logs"
-                / "transcript.jsonl"
-            )
-            if _has_symlink_component(target_agy_dir, dst):
-                collisions += 1
+        for slot in slots:
+            brain_root = state_dir / "slots" / slot / "antigravity-cli" / "brain"
+            if _has_symlink_component(state_dir, brain_root) or not brain_root.is_dir():
                 continue
+            slots_scanned += 1
+            for entry in brain_root.iterdir():
+                if not entry.is_dir() or entry.is_symlink():
+                    continue
+                src = entry / ".system_generated" / "logs" / "transcript.jsonl"
+                if not _is_safe_regular_file(state_dir, src):
+                    continue
 
-            if dst.is_file():
-                owner = manifest.get(uuid)
-                if owner != slot:
+                uuid = entry.name
+                dst = (
+                    target_agy_dir
+                    / "brain"
+                    / uuid
+                    / ".system_generated"
+                    / "logs"
+                    / "transcript.jsonl"
+                )
+                if _has_symlink_component(target_agy_dir, dst):
                     collisions += 1
                     continue
-                s_stat = src.stat()
-                d_stat = dst.stat()
-                if (
-                    s_stat.st_size == d_stat.st_size
-                    and s_stat.st_mtime_ns <= d_stat.st_mtime_ns
-                ):
-                    skipped += 1
-                    continue
 
-            if manifest.get(uuid) != slot:
-                manifest[uuid] = slot
-                _save_manifest(manifest_path, manifest)
+                if dst.is_file():
+                    owner = manifest.get(uuid)
+                    if owner != slot:
+                        collisions += 1
+                        continue
+                    s_stat = src.stat()
+                    d_stat = dst.stat()
+                    if (
+                        s_stat.st_size == d_stat.st_size
+                        and s_stat.st_mtime_ns <= d_stat.st_mtime_ns
+                    ):
+                        skipped += 1
+                        continue
 
-            _safe_copy_transcript(src, dst, target_agy_dir)
-            copied += 1
+                if manifest.get(uuid) != slot:
+                    manifest[uuid] = slot
+                    _save_manifest(manifest_path, manifest)
+
+                _safe_copy_transcript(src, dst, target_agy_dir)
+                copied += 1
 
     return {
         "copied": copied,

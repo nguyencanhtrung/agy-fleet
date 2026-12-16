@@ -24,6 +24,7 @@ from .config import (
     FleetConfig,
     atomic_write_text,
     expand_path,
+    fleet_lock,
     load_config,
     resolve_worktree_git_dir,
     save_slot_assignment,
@@ -242,9 +243,11 @@ def _cmd_init(args: argparse.Namespace, cfg: FleetConfig) -> int:
     if not agy_bin.is_file():
         print(f"Warning: agy binary not found at {agy_bin}", file=sys.stderr)
 
-    _ensure_slot_dirs(cfg)
-    _build_image(cfg)
-    compose_path = _write_compose(cfg)
+    with fleet_lock(fleet_state_dir(cfg) / ".fleet.lock"):
+        cfg = load_config(cfg.config_path)
+        _ensure_slot_dirs(cfg)
+        _build_image(cfg)
+        compose_path = _write_compose(cfg)
     print(f"Initialized agy-fleet. Compose written to {compose_path}")
     return 0
 
@@ -255,27 +258,31 @@ def _cmd_build(args: argparse.Namespace, cfg: FleetConfig) -> int:
 
 
 def _cmd_up(args: argparse.Namespace, cfg: FleetConfig) -> int:
-    slots = _resolve_slots_arg(cfg, args.slot)
-    _ensure_slot_dirs(cfg, slots)
-    _write_compose(cfg)
-    cmd = [*_compose_base(cfg), "up", "-d"]
-    if args.slot:
-        cmd.append(service_name(args.slot))
-    _run(cmd)
-    for s in slots:
-        if cfg.slots[s].repo and not cfg.slots[s].worktree:
-            _sync_standalone_repo(cfg, s)
+    with fleet_lock(fleet_state_dir(cfg) / ".fleet.lock"):
+        cfg = load_config(cfg.config_path)
+        slots = _resolve_slots_arg(cfg, args.slot)
+        _ensure_slot_dirs(cfg, slots)
+        _write_compose(cfg)
+        cmd = [*_compose_base(cfg), "up", "-d"]
+        if args.slot:
+            cmd.append(service_name(args.slot))
+        _run(cmd)
+        for s in slots:
+            if cfg.slots[s].repo and not cfg.slots[s].worktree:
+                _sync_standalone_repo(cfg, s)
     return 0
 
 
 def _cmd_down(args: argparse.Namespace, cfg: FleetConfig) -> int:
-    _resolve_slots_arg(cfg, args.slot)
-    if not _compose_file(cfg).is_file():
-        _write_compose(cfg)
-    cmd = [*_compose_base(cfg), "stop"]
-    if args.slot:
-        cmd.append(service_name(args.slot))
-    _run(cmd)
+    with fleet_lock(fleet_state_dir(cfg) / ".fleet.lock"):
+        cfg = load_config(cfg.config_path)
+        _resolve_slots_arg(cfg, args.slot)
+        if not _compose_file(cfg).is_file():
+            _write_compose(cfg)
+        cmd = [*_compose_base(cfg), "stop"]
+        if args.slot:
+            cmd.append(service_name(args.slot))
+        _run(cmd)
     return 0
 
 
@@ -294,99 +301,137 @@ def _cmd_logout(args: argparse.Namespace, cfg: FleetConfig) -> int:
 
 
 def _cmd_assign(args: argparse.Namespace, cfg: FleetConfig) -> int:
-    _resolve_slots_arg(cfg, args.slot)
-
     if args.worktree and args.repo:
         raise SystemExit("Pass either <worktree> OR --repo/--branch, not both.")
     if not args.worktree and not args.repo:
         raise SystemExit("Provide <worktree> or --repo <name>.")
 
-    old_toml = cfg.config_path.read_text(encoding="utf-8")
-    compose_path = _compose_file(cfg)
-    old_compose = (
-        compose_path.read_text(encoding="utf-8") if compose_path.is_file() else None
-    )
-    prior_state = _inspect_container_state(cfg, args.slot)
-    if prior_state == "unknown":
-        raise SystemExit(
-            f"Cannot determine container state for slot {args.slot!r}; aborting."
-        )
-    if prior_state in {"running", "stopped"} and old_compose is None:
-        raise SystemExit(
-            f"Container for slot {args.slot!r} exists ({prior_state}) without prior compose.yaml; run 'rm' or 'up' first."
-        )
+    with fleet_lock(fleet_state_dir(cfg) / ".fleet.lock"):
+        cfg = load_config(cfg.config_path)
+        _resolve_slots_arg(cfg, args.slot)
+        current_slot = cfg.slots[args.slot]
+        if (current_slot.worktree or current_slot.repo) and not getattr(args, "force", False):
+            raise SystemExit(
+                f"Slot {args.slot!r} is already assigned; unassign first or pass --force."
+            )
 
-    if args.worktree:
-        wt = expand_path(args.worktree)
+        old_toml = cfg.config_path.read_text(encoding="utf-8")
+        compose_path = _compose_file(cfg)
+        old_compose = (
+            compose_path.read_text(encoding="utf-8") if compose_path.is_file() else None
+        )
+        prior_state = _inspect_container_state(cfg, args.slot)
+        if prior_state == "unknown":
+            raise SystemExit(
+                f"Cannot determine container state for slot {args.slot!r}; aborting."
+            )
+        if prior_state in {"running", "stopped"} and old_compose is None:
+            raise SystemExit(
+                f"Container for slot {args.slot!r} exists ({prior_state}) without prior compose.yaml; run 'rm' or 'up' first."
+            )
+
+        if args.worktree:
+            wt = expand_path(args.worktree)
+            try:
+                resolve_worktree_git_dir(wt)
+                if not getattr(args, "allow_primary", False) and not (wt / ".git").is_file():
+                    raise ValueError(
+                        f"Primary checkout is not allowed without --allow-primary: {wt}"
+                    )
+                wt_resolved = wt.resolve()
+            except ValueError as exc:
+                raise SystemExit(f"Invalid worktree: {exc}") from exc
+
+            for other_name, other_slot in cfg.slots.items():
+                if other_name == args.slot or not other_slot.worktree:
+                    continue
+                other_wt = expand_path(other_slot.worktree)
+                other_cmp = other_wt.resolve() if other_wt.exists() else other_wt
+                if other_cmp == wt_resolved:
+                    raise SystemExit(
+                        f"Worktree {wt_resolved} is already assigned to slot {other_name!r}."
+                    )
+
+            save_slot_assignment(cfg.config_path, args.slot, worktree=str(wt_resolved))
+        else:
+            if args.repo not in cfg.repos:
+                raise SystemExit(f"Unknown repo {args.repo!r} in {cfg.config_path}")
+            save_slot_assignment(
+                cfg.config_path,
+                args.slot,
+                worktree=None,
+                repo=args.repo,
+                branch=args.branch,
+            )
+
+        runtime_touched = False
         try:
-            resolve_worktree_git_dir(wt)
-            wt_resolved = wt.resolve()
-        except ValueError as exc:
-            raise SystemExit(f"Invalid worktree: {exc}") from exc
-        save_slot_assignment(cfg.config_path, args.slot, worktree=str(wt_resolved))
-    else:
-        if args.repo not in cfg.repos:
-            raise SystemExit(f"Unknown repo {args.repo!r} in {cfg.config_path}")
-        save_slot_assignment(
-            cfg.config_path,
-            args.slot,
-            worktree=None,
-            repo=args.repo,
-            branch=args.branch,
-        )
+            new_cfg = load_config(cfg.config_path)
+            _ensure_slot_dirs(new_cfg, [args.slot])
+            _write_compose(new_cfg)
+            svc = service_name(args.slot)
+            runtime_touched = True
+            _run([*_compose_base(new_cfg), "up", "-d", "--force-recreate", svc])
 
-    runtime_touched = False
-    try:
-        new_cfg = load_config(cfg.config_path)
-        _ensure_slot_dirs(new_cfg, [args.slot])
-        _write_compose(new_cfg)
-        svc = service_name(args.slot)
-        runtime_touched = True
-        _run([*_compose_base(new_cfg), "up", "-d", "--force-recreate", svc])
-
-        if args.repo:
-            _sync_standalone_repo(new_cfg, args.slot)
-    except Exception:
-        _rollback_slot_change(
-            cfg, args.slot, old_toml, old_compose, prior_state, runtime_touched
-        )
-        raise
+            if args.repo:
+                _sync_standalone_repo(new_cfg, args.slot)
+        except Exception:
+            _rollback_slot_change(
+                cfg, args.slot, old_toml, old_compose, prior_state, runtime_touched
+            )
+            raise
 
     print(f"Assigned slot {args.slot!r}.")
     return 0
 
 
 def _cmd_unassign(args: argparse.Namespace, cfg: FleetConfig) -> int:
-    _resolve_slots_arg(cfg, args.slot)
-    old_toml = cfg.config_path.read_text(encoding="utf-8")
-    compose_path = _compose_file(cfg)
-    old_compose = (
-        compose_path.read_text(encoding="utf-8") if compose_path.is_file() else None
-    )
-    prior_state = _inspect_container_state(cfg, args.slot)
-    if prior_state == "unknown":
-        raise SystemExit(
-            f"Cannot determine container state for slot {args.slot!r}; aborting."
-        )
-    if prior_state in {"running", "stopped"} and old_compose is None:
-        raise SystemExit(
-            f"Container for slot {args.slot!r} exists ({prior_state}) without prior compose.yaml; run 'rm' or 'up' first."
-        )
+    with fleet_lock(fleet_state_dir(cfg) / ".fleet.lock"):
+        cfg = load_config(cfg.config_path)
+        _resolve_slots_arg(cfg, args.slot)
+        expect_wt = getattr(args, "expect_worktree", None)
+        if expect_wt:
+            expected_resolved = expand_path(expect_wt).resolve()
+            cur_wt = cfg.slots[args.slot].worktree
+            if not cur_wt:
+                raise SystemExit(
+                    f"Slot {args.slot!r} has no worktree assigned (expected {expected_resolved})."
+                )
+            cur_resolved = expand_path(cur_wt).resolve()
+            if cur_resolved != expected_resolved:
+                raise SystemExit(
+                    f"Slot {args.slot!r} worktree mismatch: expected {expected_resolved}, got {cur_resolved}."
+                )
 
-    save_slot_assignment(cfg.config_path, args.slot, worktree=None, repo=None, branch=None)
-    runtime_touched = False
-    try:
-        new_cfg = load_config(cfg.config_path)
-        _ensure_slot_dirs(new_cfg, [args.slot])
-        _write_compose(new_cfg)
-        svc = service_name(args.slot)
-        runtime_touched = True
-        _run([*_compose_base(new_cfg), "up", "-d", "--force-recreate", svc])
-    except Exception:
-        _rollback_slot_change(
-            cfg, args.slot, old_toml, old_compose, prior_state, runtime_touched
+        old_toml = cfg.config_path.read_text(encoding="utf-8")
+        compose_path = _compose_file(cfg)
+        old_compose = (
+            compose_path.read_text(encoding="utf-8") if compose_path.is_file() else None
         )
-        raise
+        prior_state = _inspect_container_state(cfg, args.slot)
+        if prior_state == "unknown":
+            raise SystemExit(
+                f"Cannot determine container state for slot {args.slot!r}; aborting."
+            )
+        if prior_state in {"running", "stopped"} and old_compose is None:
+            raise SystemExit(
+                f"Container for slot {args.slot!r} exists ({prior_state}) without prior compose.yaml; run 'rm' or 'up' first."
+            )
+
+        save_slot_assignment(cfg.config_path, args.slot, worktree=None, repo=None, branch=None)
+        runtime_touched = False
+        try:
+            new_cfg = load_config(cfg.config_path)
+            _ensure_slot_dirs(new_cfg, [args.slot])
+            _write_compose(new_cfg)
+            svc = service_name(args.slot)
+            runtime_touched = True
+            _run([*_compose_base(new_cfg), "up", "-d", "--force-recreate", svc])
+        except Exception:
+            _rollback_slot_change(
+                cfg, args.slot, old_toml, old_compose, prior_state, runtime_touched
+            )
+            raise
     print(f"Unassigned slot {args.slot!r}.")
     return 0
 
@@ -454,7 +499,10 @@ def _inspect_llmyard_mounted(cfg: FleetConfig, slot: str, llmyard_home: Path) ->
 
 def _cmd_status(args: argparse.Namespace, cfg: FleetConfig) -> int:
     if not _compose_file(cfg).is_file():
-        _write_compose(cfg)
+        with fleet_lock(fleet_state_dir(cfg) / ".fleet.lock"):
+            cfg = load_config(cfg.config_path)
+            if not _compose_file(cfg).is_file():
+                _write_compose(cfg)
 
     ps_proc = _run(
         [*_compose_base(cfg), "ps", "--all", "--format", "json"],
@@ -570,12 +618,16 @@ def _cmd_sync_llmtop(args: argparse.Namespace, cfg: FleetConfig) -> int:
         scan_proc = _run(["llmtop", "scan"], check=False)
         if scan_proc.returncode != 0:
             return scan_proc.returncode
+    if stats["collisions"] > 0:
+        print(
+            f"Warning: {stats['collisions']} transcript collision(s) skipped.",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
 def _cmd_rm(args: argparse.Namespace, cfg: FleetConfig) -> int:
-    _resolve_slots_arg(cfg, args.slot)
-    cname = container_name(cfg.config_path, args.slot)
     if args.purge and not args.yes:
         ans = input(
             f"Purge container, volumes, and saved auth state for slot {args.slot!r}? [y/N] "
@@ -584,43 +636,48 @@ def _cmd_rm(args: argparse.Namespace, cfg: FleetConfig) -> int:
             print("Aborted.")
             return 1
 
-    rm_proc = _run(
-        [*_docker_base(cfg), "rm", "-f", cname],
-        capture=True,
-        check=False,
-    )
-    if rm_proc.returncode != 0:
-        err = (rm_proc.stderr or rm_proc.stdout).strip()
-        if "no such container" not in err.lower():
-            print(
-                f"Failed to remove container for slot {args.slot!r}: {err}",
-                file=sys.stderr,
-            )
-            return 1
+    with fleet_lock(fleet_state_dir(cfg) / ".fleet.lock"):
+        cfg = load_config(cfg.config_path)
+        _resolve_slots_arg(cfg, args.slot)
+        cname = container_name(cfg.config_path, args.slot)
 
-    if args.purge:
-        proj = _compose_project(cfg)
-        for vol in (f"{proj}_agy-home-{args.slot}", f"{proj}_agy-ws-{args.slot}"):
-            vol_proc = _run(
-                [*_docker_base(cfg), "volume", "rm", "-f", vol],
-                capture=True,
-                check=False,
-            )
-            if vol_proc.returncode != 0:
-                err = (vol_proc.stderr or vol_proc.stdout).strip()
-                if "no such volume" not in err.lower():
-                    print(
-                        f"Failed to remove volume {vol!r}: {err}",
-                        file=sys.stderr,
-                    )
-                    return 1
-        slot_dir = fleet_state_dir(cfg) / "slots" / args.slot
-        if slot_dir.exists():
-            shutil.rmtree(slot_dir)
-        print(f"Purged slot {args.slot!r}.")
-    else:
-        print(f"Removed container for slot {args.slot!r}.")
-    return 0
+        rm_proc = _run(
+            [*_docker_base(cfg), "rm", "-f", cname],
+            capture=True,
+            check=False,
+        )
+        if rm_proc.returncode != 0:
+            err = (rm_proc.stderr or rm_proc.stdout).strip()
+            if "no such container" not in err.lower():
+                print(
+                    f"Failed to remove container for slot {args.slot!r}: {err}",
+                    file=sys.stderr,
+                )
+                return 1
+
+        if args.purge:
+            proj = _compose_project(cfg)
+            for vol in (f"{proj}_agy-home-{args.slot}", f"{proj}_agy-ws-{args.slot}"):
+                vol_proc = _run(
+                    [*_docker_base(cfg), "volume", "rm", "-f", vol],
+                    capture=True,
+                    check=False,
+                )
+                if vol_proc.returncode != 0:
+                    err = (vol_proc.stderr or vol_proc.stdout).strip()
+                    if "no such volume" not in err.lower():
+                        print(
+                            f"Failed to remove volume {vol!r}: {err}",
+                            file=sys.stderr,
+                        )
+                        return 1
+            slot_dir = fleet_state_dir(cfg) / "slots" / args.slot
+            if slot_dir.exists():
+                shutil.rmtree(slot_dir)
+            print(f"Purged slot {args.slot!r}.")
+        else:
+            print(f"Removed container for slot {args.slot!r}.")
+        return 0
 
 
 def _cmd_doctor(args: argparse.Namespace, cfg: FleetConfig) -> int:
@@ -721,9 +778,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_assign.add_argument("worktree", nargs="?", default=None)
     p_assign.add_argument("--repo", default=None)
     p_assign.add_argument("--branch", default=None)
+    p_assign.add_argument("--force", action="store_true", help="Overwrite an already assigned slot")
+    p_assign.add_argument("--allow-primary", action="store_true", help="Allow assigning a primary repo checkout")
 
     p_unassign = sub.add_parser("unassign", help="Remove worktree/repo mount from slot")
     p_unassign.add_argument("slot")
+    p_unassign.add_argument("--expect-worktree", default=None, help="Abort unless slot matches this worktree")
 
     p_run = sub.add_parser("run", help="Run agy inside slot container")
     p_run.add_argument("slot")

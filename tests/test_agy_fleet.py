@@ -569,7 +569,7 @@ class TestCliLifecycle(unittest.TestCase):
             cfg = load_config(cfg_path)
             compose_path = cli._compose_file(cfg)
             cname = container_name(cfg_path, "a1")
-            args = SimpleNamespace(slot="a1", worktree=None, repo="app2", branch="feat")
+            args = SimpleNamespace(slot="a1", worktree=None, repo="app2", branch="feat", force=True, allow_primary=False)
 
             # Case 1: absent container, partial up --force-recreate failure -> removes compose.yaml and rm -f container
             calls_absent: list[list[str]] = []
@@ -655,7 +655,7 @@ class TestCliLifecycle(unittest.TestCase):
             )
             cfg_path.write_text(initial_toml, encoding="utf-8")
             cfg = load_config(cfg_path)
-            args = SimpleNamespace(slot="a1", worktree=None, repo="app2", branch="feat")
+            args = SimpleNamespace(slot="a1", worktree=None, repo="app2", branch="feat", force=True, allow_primary=False)
 
             # 1. Docker socket error containing "No such file or directory" -> "unknown" -> abort
             with patch.object(
@@ -703,6 +703,91 @@ class TestCliLifecycle(unittest.TestCase):
 
             self.assertEqual(cfg_path.read_text(encoding="utf-8"), initial_toml)
             self.assertFalse(any("up" in c or "rm" in c for c in calls_pre_err))
+
+    def test_assign_guards_occupied_slot_duplicate_worktree_primary_repo_and_expect_worktree(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            wt1 = root / "wt1"
+            wt2 = root / "wt2"
+            _init_git_repo(repo)
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "feat/1", str(wt1)], cwd=repo, check=True)
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "feat/2", str(wt2)], cwd=repo, check=True)
+
+            cfg_path = root / "fleet.toml"
+            cfg_path.write_text(
+                f'[defaults]\nstate_dir = "{root / "state"}"\n\n'
+                f'[slots.a1]\nworktree = "{wt1.resolve()}"\n\n'
+                '[slots.a2]\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+
+            # 1. Occupied slot rejected without --force
+            with self.assertRaises(SystemExit):
+                cli._cmd_assign(
+                    SimpleNamespace(slot="a1", worktree=str(wt2), repo=None, branch=None, force=False, allow_primary=False),
+                    cfg,
+                )
+
+            # 2. Duplicate worktree across slots rejected
+            with patch.object(
+                cli,
+                "_run",
+                return_value=subprocess.CompletedProcess(["docker"], 1, "", "Error: No such container"),
+            ):
+                with self.assertRaises(SystemExit):
+                    cli._cmd_assign(
+                        SimpleNamespace(slot="a2", worktree=str(wt1), repo=None, branch=None, force=False, allow_primary=False),
+                        cfg,
+                    )
+
+            # 3. Primary repo checkout rejected without --allow-primary
+            with patch.object(
+                cli,
+                "_run",
+                return_value=subprocess.CompletedProcess(["docker"], 1, "", "Error: No such container"),
+            ):
+                with self.assertRaises(SystemExit):
+                    cli._cmd_assign(
+                        SimpleNamespace(slot="a2", worktree=str(repo), repo=None, branch=None, force=False, allow_primary=False),
+                        cfg,
+                    )
+
+            # 4. unassign --expect-worktree rejects mismatch and succeeds on match
+            with self.assertRaises(SystemExit):
+                cli._cmd_unassign(SimpleNamespace(slot="a1", expect_worktree=str(wt2)), cfg)
+
+            with patch.object(
+                cli,
+                "_run",
+                return_value=subprocess.CompletedProcess(["docker"], 1, "", "Error: No such container"),
+            ):
+                rc = cli._cmd_unassign(SimpleNamespace(slot="a1", expect_worktree=str(wt1)), cfg)
+            self.assertEqual(rc, 0)
+            self.assertIsNone(load_config(cfg_path).slots["a1"].worktree)
+
+    def test_sync_llmtop_returns_nonzero_on_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "fleet.toml"
+            cfg_path.write_text(
+                f'[defaults]\nstate_dir = "{root / "state"}"\n\n[slots.a1]\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            with (
+                patch.object(
+                    cli,
+                    "sync_llmtop_transcripts",
+                    return_value={"copied": 0, "skipped": 0, "collisions": 1, "slots_scanned": 1},
+                ),
+                patch.object(cli.shutil, "which", return_value=None),
+            ):
+                rc = cli._cmd_sync_llmtop(SimpleNamespace(no_scan=True), cfg)
+            self.assertEqual(rc, 1)
 
 
 if __name__ == "__main__":

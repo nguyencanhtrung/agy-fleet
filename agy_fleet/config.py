@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import os
 import re
 import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Iterator
 
 SLOT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
@@ -61,6 +64,21 @@ def validate_slot_name(name: str) -> None:
         raise ValueError(
             f"Invalid slot name {name!r}: must match ^[a-z0-9][a-z0-9_-]*$"
         )
+
+
+@contextmanager
+def fleet_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive advisory lock on lock_path for the duration of the block."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def atomic_write_text(path: Path, text: str) -> None:

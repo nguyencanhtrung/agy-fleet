@@ -249,9 +249,14 @@ branch = "main"
                 s1_mounts,
             )
             self.assertIn((str(llmyard_dir), str(llmyard_dir), True), s1_mounts)
-            self.assertIn(
-                (str(llmyard_dir / "state"), str(llmyard_dir / "state"), False),
-                s1_mounts,
+            self.assertFalse(
+                [
+                    m
+                    for m in s1_mounts
+                    if (m[0] == str(llmyard_dir) or m[0].startswith(f"{llmyard_dir}/"))
+                    and not m[2]
+                ],
+                "llmyard_home must have no read-write mount",
             )
             self.assertIn(
                 (

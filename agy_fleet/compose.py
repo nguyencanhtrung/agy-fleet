@@ -86,9 +86,8 @@ def generate_compose(cfg: FleetConfig) -> str:
         ]
 
         if has_llmyard:
+            # State stays read-only: only the host orchestrator writes llmyard state.
             volumes.append(f"{llmyard_home}:{llmyard_home}:ro")
-            llmyard_state = llmyard_home / "state"
-            volumes.append(f"{llmyard_state}:{llmyard_state}:rw")
 
         working_dir = "/home/dev"
         if slot.worktree:

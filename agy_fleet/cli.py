@@ -79,10 +79,6 @@ def _ensure_slot_dirs(cfg: FleetConfig, slots: list[str] | None = None) -> None:
         agy_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(agy_dir, 0o700)
 
-    llmyard_home = expand_path(cfg.defaults.llmyard_home)
-    if llmyard_home.is_dir():
-        (llmyard_home / "state").mkdir(parents=True, exist_ok=True)
-
 
 def _write_compose(cfg: FleetConfig) -> Path:
     compose_path = _compose_file(cfg)

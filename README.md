@@ -7,7 +7,7 @@ Isolated multi-account container runner for Antigravity CLI (`agy`), designed fo
 - **1 Slot = 1 Isolated Container & State:** Each slot has its own Docker volume (`agy-fleet-<hash>_agy-home-<slot>`) and state dir (`~/.agy-fleet/<fleet-id>/slots/<slot>/antigravity-cli`) for manual `agy login --no-browser`. No OAuth token extraction or rotation.
 - **Orchestrator Mode (default):** Mounts exactly one host git worktree (`:rw`), its `.git` pointer file (`:ro`), and the common `.git` dir (`:ro`, `GIT_OPTIONAL_LOCKS=0`). Agents edit code directly without modifying local Git metadata or pushing (no host SSH keys/credentials mounted).
 - **Standalone Mode (VPS):** Uses a per-slot `/work` volume and clones via `--repo` / `--branch` (requires repo SSH/Git credentials).
-- **Integrations:** Mounts `~/.llmyard` (`:ro`) and `~/.llmyard/state` (`:rw`); `sync-llmtop` incrementally copies `transcript.jsonl` to `~/.gemini/antigravity-cli/brain/` (never tokens or DBs) and runs `llmtop scan` if available. Supports Docker Engine and Kiri (`docker_context = "kiri"`).
+- **Integrations:** Mounts `~/.llmyard` read-only, including `~/.llmyard/state` (only the host orchestrator writes state); `sync-llmtop` incrementally copies `transcript.jsonl` to `~/.gemini/antigravity-cli/brain/` (never tokens or DBs) and runs `llmtop scan` if available. Supports Docker Engine and Kiri (`docker_context = "kiri"`).
 
 > **TOS Note:** Uses unmodified official `agy` binaries with manual per-slot sign-in. Keep accounts out of a shared Google One Family Group to maintain separate quota pools.
 

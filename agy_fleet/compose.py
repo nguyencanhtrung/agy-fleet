@@ -7,7 +7,13 @@ import json
 import re
 from pathlib import Path
 
-from .config import FleetConfig, expand_path, resolve_worktree_git_dir
+from .config import (
+    FleetConfig,
+    expand_path,
+    resolve_llmyard_bin,
+    resolve_llmyard_package,
+    resolve_worktree_git_dir,
+)
 
 GIT_IDENTITY_RE = re.compile(r"^\s*(.+?)\s*<([^<>]+)>\s*$")
 
@@ -55,6 +61,8 @@ def generate_compose(cfg: FleetConfig) -> str:
     agy_bin = expand_path(cfg.defaults.agy_binary)
     llmyard_home = expand_path(cfg.defaults.llmyard_home)
     has_llmyard = llmyard_home.is_dir()
+    llmyard_pkg = resolve_llmyard_package(cfg.defaults.llmyard_package)
+    llmyard_bin = resolve_llmyard_bin(llmyard_pkg) if llmyard_pkg is not None else None
 
     for slot_name, slot in cfg.slots.items():
         svc = service_name(slot_name)
@@ -69,6 +77,10 @@ def generate_compose(cfg: FleetConfig) -> str:
         env: dict[str, str] = {"GIT_OPTIONAL_LOCKS": "0"}
         if has_llmyard:
             env["LLMYARD_HOME"] = str(llmyard_home)
+        if llmyard_pkg is not None:
+            env["LLMYARD_NODE"] = cfg.defaults.llmyard_node
+            if llmyard_bin:
+                env["LLMYARD_BIN"] = llmyard_bin
         if slot.git_identity:
             parsed = parse_git_identity(slot.git_identity)
             if parsed:
@@ -78,16 +90,23 @@ def generate_compose(cfg: FleetConfig) -> str:
                 env["GIT_COMMITTER_NAME"] = author_name
                 env["GIT_COMMITTER_EMAIL"] = author_email
 
-        slot_agy_dir = state_dir / "slots" / slot_name / "antigravity-cli"
+        slot_base = state_dir / "slots" / slot_name
+        slot_agy_dir = slot_base / "antigravity-cli"
+        slot_inbox_dir = slot_base / "inbox"
+        slot_outbox_dir = slot_base / "outbox"
         volumes: list[str] = [
             f"{home_vol}:/home/dev",
             f"{slot_agy_dir}:/home/dev/.gemini/antigravity-cli:rw",
+            f"{slot_inbox_dir}:/home/dev/inbox:ro",
+            f"{slot_outbox_dir}:/home/dev/outbox:rw",
             f"{agy_bin}:/usr/local/bin/agy:ro",
         ]
 
         if has_llmyard:
             # State stays read-only: only the host orchestrator writes llmyard state.
             volumes.append(f"{llmyard_home}:{llmyard_home}:ro")
+        if llmyard_pkg is not None:
+            volumes.append(f"{llmyard_pkg}:/opt/llmyard:ro")
 
         working_dir = "/home/dev"
         if slot.worktree:
@@ -98,6 +117,7 @@ def generate_compose(cfg: FleetConfig) -> str:
             if (wt_resolved / ".git").is_file():
                 volumes.append(f"{wt_resolved / '.git'}:{wt_resolved / '.git'}:ro")
             volumes.append(f"{common_git}:{common_git}:ro")
+            env["MISE_TRUSTED_CONFIG_PATHS"] = str(wt_resolved)
             working_dir = str(wt_resolved)
         elif slot.repo:
             ws_vol = f"agy-ws-{slot_name}"

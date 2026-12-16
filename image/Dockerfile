@@ -7,10 +7,12 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
+    build-essential \
     ca-certificates \
     curl \
     git \
     jq \
+    make \
     openssh-client \
     ripgrep \
     unzip \
@@ -43,7 +45,8 @@ ENV GIT_OPTIONAL_LOCKS=0
 ENV PATH="/home/dev/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin"
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod 755 /usr/local/bin/entrypoint.sh
+COPY llmyard /usr/local/bin/llmyard
+RUN chmod 755 /usr/local/bin/entrypoint.sh /usr/local/bin/llmyard
 
 USER dev
 WORKDIR /home/dev

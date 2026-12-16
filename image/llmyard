@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -e
+
+if [ ! -f /opt/llmyard/package.json ]; then
+  echo "Error: llmyard package is not mounted at /opt/llmyard" >&2
+  exit 1
+fi
+
+bin_rel="${LLMYARD_BIN:-}"
+if [ -z "$bin_rel" ]; then
+  bin_rel="$(jq -r 'if (.bin | type) == "string" then .bin elif (.bin | type) == "object" then (.bin.llmyard // (.bin | to_entries[0].value // empty)) else empty end' /opt/llmyard/package.json)"
+fi
+if [ -z "$bin_rel" ] || [ ! -f "/opt/llmyard/${bin_rel}" ]; then
+  echo "Error: llmyard bin entry not found in /opt/llmyard" >&2
+  exit 1
+fi
+
+node_ver="${LLMYARD_NODE:-24}"
+exec mise exec "node@${node_ver}" -- node "/opt/llmyard/${bin_rel}" "$@"

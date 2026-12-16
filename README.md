@@ -1,75 +1,108 @@
 # agy-fleet
 
-Công cụ điều phối nhiều container `agy` (Antigravity CLI) cô lập cho từng tài khoản Google AI Pro, tương thích sẵn với quy trình **Orchestrator (Herdr)**, **`llmyard`** và **`llmtop`**.
+Isolated multi-account container runner for Antigravity CLI (`agy`), designed for **Orchestrator / Herdr**, **`llmyard`**, and **`llmtop`**.
 
-## Kiến trúc & Nguyên tắc
+## Architecture
 
-- **1 Slot = 1 Container + 1 State độc lập:** Mỗi slot dùng một volume `agy-home-<slot>` và thư mục `~/.agy-fleet/<fleet-id>/slots/<slot>/antigravity-cli` riêng để lưu phiên đăng nhập (`agy login --no-browser`). Không dùng chung hay xoay vòng OAuth token giữa các slot.
-- **Mode Orchestrator (mặc định trên máy dev):** Gắn chính xác 1 `git worktree` (`:rw`), file con trỏ `.git` của worktree (`:ro`) và `.git` gốc (`:ro`, kèm `GIT_OPTIONAL_LOCKS=0`). Container sửa code trực tiếp trên worktree nhưng không thể sửa metadata Git cục bộ (`commit`, `gc`, `pack-refs`), và việc không mount SSH key / Git credential từ host giúp ngăn container push trực tiếp. *(Giới hạn đã biết: thư mục con `subdir/.git` tự tạo bên trong cây `:rw` không nằm trong phạm vi bảo vệ này — nên bật `safe.directory` hoặc kiểm tra untracked files trước khi chạy git ở thư mục con).*
-- **Mode Standalone (VPS/server):** Gắn volume `/work` riêng và clone repo theo `--repo` / `--branch` (yêu cầu SSH key hoặc credential Git phù hợp để truy cập remote).
-- **Tích hợp `llmyard`:** Mount `~/.llmyard` dạng `:ro` và `~/.llmyard/state` dạng `:rw` theo đúng đường dẫn host.
-- **Tích hợp `llmtop`:** Lệnh `agy-fleet sync-llmtop` copy tăng dần `brain/<uuid>/.system_generated/logs/transcript.jsonl` từ từng slot về `~/.gemini/antigravity-cli/brain/` (không chạm tới token hay `conversation_summaries.db`), sau đó chạy `llmtop scan` nếu `llmtop` có trong `PATH`.
-- **Cô lập theo fleet:** Compose project, container, Docker volume (được gắn prefix theo project `agy-fleet-<hash>`) và state trên host đều được tách theo từng file `fleet.toml`.
-- **Hỗ trợ Docker Engine & Kiri:** Đổi `docker_context = "kiri"` trong `fleet.toml` nếu chạy qua Kiri.
+- **1 Slot = 1 Isolated Container & State:** Each slot has its own Docker volume (`agy-fleet-<hash>_agy-home-<slot>`) and state dir (`~/.agy-fleet/<fleet-id>/slots/<slot>/antigravity-cli`) for manual `agy login --no-browser`. No OAuth token extraction or rotation.
+- **Orchestrator Mode (default):** Mounts exactly one host git worktree (`:rw`), its `.git` pointer file (`:ro`), and the common `.git` dir (`:ro`, `GIT_OPTIONAL_LOCKS=0`). Agents edit code directly without modifying local Git metadata or pushing (no host SSH keys/credentials mounted).
+- **Standalone Mode (VPS):** Uses a per-slot `/work` volume and clones via `--repo` / `--branch` (requires repo SSH/Git credentials).
+- **Integrations:** Mounts `~/.llmyard` (`:ro`) and `~/.llmyard/state` (`:rw`); `sync-llmtop` incrementally copies `transcript.jsonl` to `~/.gemini/antigravity-cli/brain/` (never tokens or DBs) and runs `llmtop scan` if available. Supports Docker Engine and Kiri (`docker_context = "kiri"`).
 
-> **Lưu ý TOS:** Chỉ sử dụng binary `agy` chính thức không chỉnh sửa và tự đăng nhập thủ công qua `agy-fleet login <slot>`. Không dùng chung Google One Family Group nếu muốn tách pool quota giữa các tài khoản.
+> **TOS Note:** Uses unmodified official `agy` binaries with manual per-slot sign-in. Keep accounts out of a shared Google One Family Group to maintain separate quota pools.
 
-## Yêu cầu
+## Requirements
 
-- Python >= 3.11 (chỉ dùng thư viện chuẩn, không cần `pip install`)
-- Docker Engine + Docker Compose v2 (hoặc Kiri context)
-- Binary `agy` cài sẵn trên host (mặc định `~/.local/bin/agy`)
+- Python >= 3.11 (stdlib only)
+- Docker Engine + Compose v2 (or Kiri context)
+- Official `agy` binary on host (default `~/.local/bin/agy`)
 
-## Triển khai nhanh trên server mới
+## Quickstart
 
 ```bash
 git clone git@github.com:nguyencanhtrung/agy-fleet.git
 cd agy-fleet
 cp fleet.example.toml fleet.toml
-# Chỉnh sửa [slots.*] trong fleet.toml
+ln -s "$(pwd)/agy-fleet" ~/.local/bin/agy-fleet   # optional: expose on PATH
 
-./agy-fleet init
-./agy-fleet up
-
-# Đăng nhập thủ công cho từng tài khoản (mỗi tài khoản một profile trình duyệt)
-./agy-fleet login a1
-./agy-fleet login a2
+agy-fleet init
+agy-fleet up
+agy-fleet login a1   # open URL in Account #1 browser profile
+agy-fleet login a2   # open URL in Account #2 browser profile
+agy-fleet status
+agy-fleet usage
 ```
 
-## Luồng dùng hàng ngày với Orchestrator / Herdr
+The defaults in `fleet.example.toml` work out of the box for Orchestrator mode (`[repos.*]` and `git_identity` are only needed in Standalone mode).
+
+## Daily Orchestrator / Herdr Workflow
 
 ```bash
-# 1. Gán worktree cho từng slot (tự mount worktree :rw và .git gốc :ro)
-./agy-fleet assign a1 ~/worktrees/my-repo/feat-issue-1
-./agy-fleet assign a2 ~/worktrees/my-repo/feat-issue-2
+# 1. Create host worktrees and assign each to a slot
+git worktree add ~/worktrees/my-repo/feat-issue-1 -b feat/issue-1
+git worktree add ~/worktrees/my-repo/feat-issue-2 -b feat/issue-2
+agy-fleet assign a1 ~/worktrees/my-repo/feat-issue-1
+agy-fleet assign a2 ~/worktrees/my-repo/feat-issue-2
 
-# 2. Chạy Coder / Reviewer trong các Herdr pane
-./agy-fleet run a1 -- --model gemini-4-hydrogen-medium --mode accept-edits
-./agy-fleet run a2 -- --model gemini-4-hydrogen-medium --mode plan
+# 2. Run Coder / Reviewer in parallel Herdr panes (or headless with -p)
+agy-fleet run a1 -- --model gemini-4-hydrogen-medium --mode accept-edits
+agy-fleet run a2 -- --model gemini-4-hydrogen-medium --mode plan
 
-# 3. Kiểm tra quota & đồng bộ thống kê llmtop
-./agy-fleet usage
-./agy-fleet sync-llmtop
+# 3. Check quota and sync transcripts to llmtop
+agy-fleet usage
+agy-fleet sync-llmtop
 
-# 4. Tháo worktree sau khi merge PR
-./agy-fleet unassign a1
+# 4. Detach worktree before removing it after merge
+agy-fleet unassign a1
+git worktree remove ~/worktrees/my-repo/feat-issue-1
 ```
 
-## Danh sách lệnh
+## Integrating with Agents / Orchestrators
 
-| Lệnh | Mô tả |
+1. Put `agy-fleet` on `PATH` (`~/.local/bin/agy-fleet`). When `--config` is omitted, it checks `./fleet.toml` first, then falls back to the `agy-fleet` repo's `fleet.toml`.
+2. Add this snippet to `CLAUDE.md`, `AGENTS.md`, or your `llmyard` orchestration rule:
+
+```markdown
+## Multi-Account Coder/Reviewer via `agy-fleet`
+- Pick an available slot (`state == "running"`, `logged_in == true`, `target == "-"`) using `agy-fleet status --json`.
+- Create a host git worktree and bind it to the slot: `agy-fleet assign <slot> <worktree-path>`.
+- Launch agents via `agy-fleet run <slot> -- <agy-args...>` (`--mode accept-edits` for coder, `--mode plan` for reviewer).
+- Record `agy-fleet usage <slot>` before/after each round, and run `agy-fleet sync-llmtop` when done.
+- Always run `agy-fleet unassign <slot>` before `git worktree remove`.
+```
+
+3. *(Optional)* Wrap the command table below and the snippet above into a shared skill (e.g. `~/.agents/skills/agy-fleet/SKILL.md`) for reuse across repositories.
+
+## Standalone Mode (VPS)
+
+Define `[repos.<name>]` and `git_identity` in `fleet.toml`, ensure container Git credentials are available, then run:
+
+```bash
+agy-fleet assign a1 --repo my-app --branch feat/issue-1
+agy-fleet shell a1
+```
+
+## Commands
+
+| Command | Description |
 |---|---|
-| `init` | Kiểm tra Docker/Compose/Python, build image `agy-base`, tạo thư mục state, sinh `compose.yaml` |
-| `build [--no-cache]` | Build lại image `agy-base` |
-| `up [slot]` / `down [slot]` | Khởi động / dừng tất cả hoặc 1 slot |
-| `login <slot>` / `logout <slot>` | Đăng nhập (`--no-browser`) hoặc đăng xuất thủ công trong slot |
-| `assign <slot> <worktree>` | Gắn worktree host (`:rw` + `.git:ro`) và recreate container |
-| `assign <slot> --repo <r> [--branch <b>]` | Chạy chế độ standalone clone trong container |
-| `unassign <slot>` | Tháo worktree/repo khỏi slot |
-| `run <slot> [-- <agy-args...>]` | Chạy `agy` trong container (tự xử lý TTY / non-TTY) |
-| `shell <slot>` | Mở bash shell trong container tại `working_dir` |
-| `status [--json]` | Xem trạng thái container, đăng nhập, worktree và `llmyard` |
-| `usage [slot]` | Chạy `agy usage` trên 1 hoặc tất cả slot |
-| `sync-llmtop [--no-scan]` | Đồng bộ transcript của mọi slot sang `llmtop` |
-| `rm <slot> [--purge] [--yes]` | Gỡ container (kèm xóa volume & state nếu có `--purge`) |
-| `doctor` | Kiểm tra môi trường, binary, quyền thư mục state và worktree |
+| `init` | Check prerequisites, build `agy-base`, create state dirs, write `compose.yaml` |
+| `build [--no-cache]` | Rebuild `agy-base` image |
+| `up [slot]` / `down [slot]` | Start or stop all (or one) slot containers |
+| `login <slot>` / `logout <slot>` | Run `agy login --no-browser` or `agy logout` in slot |
+| `assign <slot> <worktree>` | Mount host worktree (`:rw`, `.git` pointer `:ro`, common `.git` `:ro`) |
+| `assign <slot> --repo <r> [--branch <b>]` | Clone/checkout repo in standalone `/work` volume |
+| `unassign <slot>` | Remove worktree/repo mount from slot |
+| `run <slot> [-- <agy-args...>]` | Execute `agy` in slot (auto TTY / non-TTY) |
+| `shell <slot>` | Open interactive bash in slot `working_dir` |
+| `status [--json]` | Show container state, login status, target, and `llmyard` mount |
+| `usage [slot]` | Run `agy usage` for one or all slots |
+| `sync-llmtop [--no-scan]` | Sync slot transcripts to host `agy` dir and run `llmtop scan` |
+| `rm <slot> [--purge] [--yes]` | Remove container (and volumes/state with `--purge`) |
+| `doctor` | Verify runtime, binaries, state dir permissions (`0700`), and worktrees |
+
+## Security & Known Limits
+
+- **Nested `.git` directories:** Read-only mounts protect the root `.git` pointer and common `.git` dir, not a nested `subdir/.git` created inside the `:rw` worktree. Inspect or remove nested `.git` dirs (`find . -mindepth 2 -name .git`) before running host `git` inside subdirectories.
+- **`git worktree repair`:** If the host replaces `<worktree>/.git` while a container is running, re-run `agy-fleet assign <slot> <worktree>` to refresh the file bind mount.
+- **Fleet namespacing:** Volumes, containers, and state dirs are prefixed by `agy-fleet-<hash>` per `fleet.toml` path so separate fleets never collide.

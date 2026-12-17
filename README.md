@@ -98,6 +98,7 @@ agy-fleet shell a1
 | `unassign <slot> [--expect-worktree <wt>]` | Remove worktree/repo mount from slot |
 | `verify <slot> --worktree <wt> [--json]` | Verify slot target, live mount allowlist, and no Git host credentials (fail-closed) |
 | `run <slot> [--headless --brief <f>] [--conversation <id> \| --continue-last] [--round <name>] [--overwrite] [--timeout <s>] [--skip-verify] [-- <agy-args...>]` | Execute `agy` in slot (verified by default; `--skip-verify` for interactive only) |
+| `round <slot> --worktree <wt> --issue <id> --brief <f> --reports <dir> [--fresh] [--timeout <s>] [-- <agy-args...>]` | Run one orchestrated coder round (verify, usage, snapshot, headless run, result, idle check, diff); use `--mark-reviewed <round>` after review |
 | `shell <slot>` | Open interactive bash in slot `working_dir` |
 | `status [--json]` | Show container state, login status, target, and `llmyard` mount |
 | `usage [slot]` | Run `agy usage` for one or all slots |
@@ -127,6 +128,25 @@ agy-fleet run a1 --headless --brief ./brief-r2.md --continue-last --round round-
 - **Pre-launch gate:** `run` executes the same checks as `verify` for the slot's assigned worktree before starting. `--skip-verify` is an explicit operator override for interactive use only (`--headless --skip-verify` is rejected); it is not gated on a TTY. Slots assigned with `assign --repo` have no worktree and cannot pass `verify` (interactive runs on them require `--skip-verify`, and headless runs are disallowed).
 - **Outbox artifacts:** Each headless round writes `<outbox>/<round>/stream.jsonl` (created fresh unless `--overwrite` is passed), `<outbox>/<round>/result.json` (`conversation_id`, `exit_code`, `started_at`, `finished_at`, `status`, `response`, `result`), and updates `<outbox>/conversation` atomically with `O_NOFOLLOW` / `dir_fd` / `O_NONBLOCK` guards. Optional `--timeout <seconds>` stops both the host `docker compose exec` client and `agy` inside the target slot container (`pkill -TERM -x agy`, brief wait, then `pkill -KILL -x agy` if still present). `agy-fleet run` exits with `agy`'s exit code (negative signal codes map to `128 + signal`).
 - **Brief & `--` notes:** Brief content is passed to `agy -p` as a single argv element (subject to OS `MAX_ARG_STRLEN` ~128 KiB and visible in host `ps`). Always place `--` before `agy` args: without `--`, `argparse` parses known `run` options (and abbreviations such as `--continue` or `-h`) before forwarding remaining args.
+
+## Orchestrated rounds
+
+Use `agy-fleet round` to run an entire orchestrated coder round in one command, leaving all review artifacts on the host outside the worktree:
+
+```bash
+# 1. Write the coder brief (outside the worktree) and run round 1
+agy-fleet round a1 --worktree ~/worktrees/my-repo/feat-issue-8 --issue 8 --brief ~/reports/8/brief-r1.md --reports ~/reports -- --model gemini-4-hydrogen-medium --dangerously-skip-permissions
+
+# 2. Run the reviewer on ~/reports/8/8-r1/diff.patch (and response.md / summary.json)
+# 3. Record the round as reviewed so the next diff starts from this tree
+agy-fleet round a1 --worktree ~/worktrees/my-repo/feat-issue-8 --issue 8 --reports ~/reports --mark-reviewed 8-r1
+
+# 4. Write the next brief and run round 2 (resumes last valid conversation from state.json unless --fresh)
+agy-fleet round a1 --worktree ~/worktrees/my-repo/feat-issue-8 --issue 8 --brief ~/reports/8/brief-r2.md --reports ~/reports -- --model gemini-4-hydrogen-medium --dangerously-skip-permissions
+```
+
+- **Round steps (fail-closed):** Runs in order: (1) `verify` against `--worktree` and the slot's assigned worktree (and records `worktree` in `state.json`, refusing any later round or `--mark-reviewed` if `--worktree` or the slot target differs), (2) `usage` before (`unavailable` on error without failing the round), (3) base tree snapshot via a temporary `GIT_INDEX_FILE` on the first round, (4) `run --headless` (`<id>-r<N>`, or `<id>-r<N>b`/`c`/... on retry after a failed round; passes `--conversation <last valid id from state.json>` unless `--fresh` or first round, failing with `step=headless_run` prompting `--fresh` when no prior valid ID exists; default `--timeout 3600`), (5) outbox `result.json` check (`status == "SUCCESS"` and `exit_code == 0`), (6) `usage` after, (7) `docker top` idle check (`sleep infinity` only; otherwise `pkill -u dev -x -- <name>` per non-`sleep` process, then `compose restart` as a last resort), and (8) new tree snapshot + `git diff --no-ext-diff --no-textconv --binary <from> <new>`. Whenever the headless run was launched (including timeout, interrupt, or `result_check` failure), `usage_after` and `idle_check` still run before returning so no background processes remain.
+- **Report layout & exit codes:** Writes `<reports>/<id>/state.json` (`worktree`, `base_tree`, `prev_tree`, `last_round_number`, `rounds`) and `<reports>/<id>/<round>/{summary.json,usage-before.txt,usage-after.txt,result.json,response.md,diff.patch}` atomically with no-follow checks under `<reports>/<id>/.lock`. `--reports` and `<reports>/<id>` are refused under `state_dir`, any slot worktree, common `.git` dir, or main checkout. Exit `0` = passed round; non-zero with a `<round>/summary.json` = failed round (`step=<name>`, `prev_tree` unchanged; only `--mark-reviewed <round>` advances `prev_tree`); non-zero with `step=setup` (no round summary created) = tool/invocation error (not a round).
 
 ## Slot Readiness Details
 

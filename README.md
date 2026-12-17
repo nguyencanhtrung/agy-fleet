@@ -5,7 +5,7 @@ Isolated multi-account container runner for Antigravity CLI (`agy`): one contain
 ## Features
 
 - **One slot, one account:** each slot is its own container, home volume and private state dir; sign in once per slot with `agy login --no-browser`. See [architecture](docs/architecture.md).
-- **Worktree mode:** a slot mounts one host worktree read-write and its Git metadata read-only, with no host Git or SSH credentials. A standalone clone mode is available for a VPS ([configuration](docs/configuration.md#standalone-mode-vps)).
+- **Orchestrator (worktree) mode:** a slot mounts one host worktree read-write and its Git metadata read-only, with no host Git or SSH credentials. A standalone clone mode is available for a VPS ([configuration](docs/configuration.md#standalone-mode-vps)).
 - **Fail-closed checks:** `verify` (run before launch by default) checks the slot target, the live mounts and that no Git host credentials are inside. Known limits (e.g. nested `.git` dirs inside a worktree): [security](docs/security.md).
 - **Toolchain per slot:** the tools a worktree declares (`mise.toml`, `.nvmrc`, `package.json` `engines.node`, ...) are installed into that slot on `assign` ([architecture](docs/architecture.md)).
 - **Headless and orchestrated rounds:** `round` runs one coder round and keeps its result, usage and diff on the host; `review` runs an independent reviewer and signals when to stop; `release` syncs and frees the slot. See [headless rounds](docs/headless-rounds.md) and [orchestrated rounds](docs/orchestrated-rounds.md).
@@ -69,9 +69,9 @@ git worktree remove ~/worktrees/my-repo/feat-issue-8
 | `round`, `review`, `release` | Orchestrated coder round, independent review, finish |
 | `status`, `usage` | Slot state and login; `agy` quota |
 | `sync-llmtop` | Copy slot transcripts for `llmtop` |
-| `rm`, `doctor` | Remove a slot; check the host setup |
+| `rm`, `doctor` | Remove a slot's container (`--purge`: also its volumes and state); check the host setup |
 
-Flags: [docs/commands.md](docs/commands.md). Exit codes: [headless rounds](docs/headless-rounds.md), [orchestrated rounds](docs/orchestrated-rounds.md).
+Flags: [docs/commands.md](docs/commands.md). Exit codes: [headless rounds](docs/headless-rounds.md), [orchestrated rounds](docs/orchestrated-rounds.md), [verify](docs/security.md).
 
 ## Documentation
 

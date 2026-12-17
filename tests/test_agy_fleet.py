@@ -1295,7 +1295,7 @@ class TestSlotReadiness(unittest.TestCase):
             git_bin = shutil.which("git")
             pinned_path = f"{Path(git_bin).parent}:/usr/bin:/bin" if git_bin else "/usr/bin:/bin"
 
-            def run_verify_with_home(fake_home: Path, env_list=None, path_override=None):
+            def run_verify_with_home(fake_home: Path, env_list=None, path_override=None, probe_cwd=None):
                 inspect_payload = [{
                     "State": {"Running": True},
                     "Config": {"Env": env_list if env_list is not None else ["GIT_OPTIONAL_LOCKS=0"]},
@@ -1317,6 +1317,7 @@ class TestSlotReadiness(unittest.TestCase):
                         return subprocess.run(
                             ["/bin/sh", "-c", cli._CRED_PROBE_SCRIPT],
                             env=probe_env,
+                            cwd=str(probe_cwd) if probe_cwd is not None else None,
                             capture_output=True,
                             text=True,
                             check=False,
@@ -1520,6 +1521,90 @@ class TestSlotReadiness(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertTrue(cred_check(data)["passed"])
 
+            # B2. ~/.ssh/config strict allowlist probe cases
+            with self.subTest(sshconfig="clean_allowlist"):
+                h = root / "home-sshcfg-clean"
+                (h / ".ssh").mkdir(parents=True)
+                (h / ".ssh" / "config").write_text(
+                    "# comment\n   # indented comment\n\n   \t\n"
+                    "Host gh github.com\n"
+                    "  HostName github.com\n"
+                    "\tUser git\n"
+                    "  Port 22\n"
+                    "  StrictHostKeyChecking accept-new\n"
+                    "  UserKnownHostsFile ~/.ssh/known_hosts /etc/ssh/ssh_known_hosts\n"
+                    "hOsT *\n"
+                    "  uSeR dev_user+1\n",
+                    encoding="utf-8",
+                )
+                rc, data, _ = run_verify_with_home(h)
+                self.assertEqual(rc, 0)
+                self.assertTrue(cred_check(data)["passed"])
+
+            with self.subTest(sshconfig="disallowed_lines"):
+                bad_cases = [
+                    ("identityfile", b"IdentityFile /tmp/SECRET_ID_PATH\n", b"SECRET_ID_PATH"),
+                    ("identityfile2", b"IdentityFile2 /tmp/SECRET_ID2_PATH\n", b"SECRET_ID2_PATH"),
+                    ("identityagent", b"IdentityAgent /tmp/SECRET_AGENT_SOCK\n", b"SECRET_AGENT_SOCK"),
+                    ("controlpath", b"ControlPath /tmp/SECRET_CTRL_SOCK\n", b"SECRET_CTRL_SOCK"),
+                    ("controlmaster", b"ControlMaster no\n", None),
+                    ("proxycommand", b"ProxyCommand ssh -W %h:%p SECRET_BASTION\n", b"SECRET_BASTION"),
+                    ("pkcs11", b"PKCS11Provider /tmp/SECRET_PKCS11.so\n", b"SECRET_PKCS11"),
+                    ("quoted_kw", b'"Host" SECRET_QKW\n', b"SECRET_QKW"),
+                    ("quoted_val", b'Host "SECRET_QVAL"\n', b"SECRET_QVAL"),
+                    ("eq_kw", b"Host=SECRET_EQ_KW\n", b"SECRET_EQ_KW"),
+                    ("eq_val", b"User = SECRET_EQ_VAL\n", b"SECRET_EQ_VAL"),
+                    ("leading_eq", b"=Host SECRET_LEAD_EQ\n", b"SECRET_LEAD_EQ"),
+                    ("trailing_cr", b"Host SECRET_TRAIL_CR\r\n", b"SECRET_TRAIL_CR"),
+                    ("cr_in_val", b"Host a\rSECRET_CR_VAL\n", b"SECRET_CR_VAL"),
+                    ("leading_cr", b"\rHost SECRET_LEAD_CR\n", b"SECRET_LEAD_CR"),
+                    ("include_plain", b"Include conf.d/SECRET_INC.conf\n", b"SECRET_INC"),
+                    ("include_quoted", b'"Include" conf.d/SECRET_QINC.conf\n', b"SECRET_QINC"),
+                    ("include_eq", b"=Include conf.d/SECRET_EQINC.conf\n", b"SECRET_EQINC"),
+                    ("backslash", b"Host SECRET\\ BS\n", b"SECRET"),
+                    ("tab_in_val", b"Host a\tSECRET_TAB_VAL\n", b"SECRET_TAB_VAL"),
+                    ("double_space_in_val", b"Host a  SECRET_DBL_SP\n", b"SECRET_DBL_SP"),
+                    ("unknown_kw", b"ForwardAgent SECRET_FWD\n", b"SECRET_FWD"),
+                    ("empty_val", b"Host   \n", None),
+                ]
+                for cname, content, secret in bad_cases:
+                    h = root / f"home-sshcfg-bad-{cname}"
+                    (h / ".ssh").mkdir(parents=True)
+                    (h / ".ssh" / "config").write_bytes(content)
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1, cname)
+                    self.assertFalse(cred_check(data)["passed"], cname)
+                    self.assertIn("sshconfig:unsupported", cred_check(data)["detail"], cname)
+                    if secret is not None:
+                        self.assertNotIn(secret.decode("utf-8"), raw, cname)
+
+            with self.subTest(sshconfig="symlinked_config"):
+                h = root / "home-sshcfg-symlink"
+                (h / ".ssh").mkdir(parents=True)
+                target = root / "clean_outside_SECRET_cfg"
+                target.write_text("Host github.com\n  User git\n", encoding="utf-8")
+                (h / ".ssh" / "config").symlink_to(target)
+                rc, data, raw = run_verify_with_home(h)
+                self.assertEqual(rc, 1)
+                self.assertFalse(cred_check(data)["passed"])
+                self.assertIn("sshconfig:unreadable", cred_check(data)["detail"])
+                self.assertNotIn("SECRET_cfg", raw)
+
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                with self.subTest(sshconfig="unreadable_config"):
+                    h = root / "home-sshcfg-unreadable"
+                    (h / ".ssh").mkdir(parents=True)
+                    cfg_f = h / ".ssh" / "config"
+                    cfg_f.write_text("Host github.com\n  User git\n", encoding="utf-8")
+                    cfg_f.chmod(0o000)
+                    try:
+                        rc, data, _ = run_verify_with_home(h)
+                        self.assertEqual(rc, 1)
+                        self.assertFalse(cred_check(data)["passed"])
+                        self.assertIn("sshconfig:unreadable", cred_check(data)["detail"])
+                    finally:
+                        cfg_f.chmod(0o600)
+
             # C. git config probe cases
             if git_bin:
                 with self.subTest(gitconfig="credential_helper"):
@@ -1644,6 +1729,103 @@ class TestSlotReadiness(unittest.TestCase):
                     rc, data, _ = run_verify_with_home(h)
                     self.assertEqual(rc, 0)
                     self.assertTrue(cred_check(data)["passed"])
+
+                with self.subTest(gitconfig="postbuffer_clean"):
+                    h = root / "home-postbuffer"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text("[http]\n\tpostBuffer = 524288000\n", encoding="utf-8")
+                    rc, data, _ = run_verify_with_home(h)
+                    self.assertEqual(rc, 0)
+                    self.assertTrue(cred_check(data)["passed"])
+
+                with self.subTest(gitconfig="http_sslkey"):
+                    h = root / "home-http-sslkey"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text("[http]\n\tsslKey = /tmp/SECRET_SSL_KEY.pem\n", encoding="utf-8")
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    detail = cred_check(data)["detail"]
+                    self.assertIn("gitconfig:http.*.sslkey", detail)
+                    self.assertEqual(detail.count("gitconfig:http.*.sslkey"), 1)
+                    self.assertNotIn("SECRET_SSL_KEY", raw)
+
+                with self.subTest(gitconfig="http_url_cookiefile"):
+                    h = root / "home-http-cookiefile"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text(
+                        '[http "https://u:SECRET_COOKIE_URL@github.com/"]\n\tcookieFile = /tmp/SECRET_COOKIES.txt\n',
+                        encoding="utf-8",
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("gitconfig:http.*.cookiefile", cred_check(data)["detail"])
+                    self.assertNotIn("SECRET_COOKIE_URL", raw)
+                    self.assertNotIn("SECRET_COOKIES", raw)
+
+                with self.subTest(gitconfig="http_proxy"):
+                    h = root / "home-http-proxy"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text(
+                        "[http]\n\tproxy = http://user:SECRET_HTTP_PROXY@proxy.internal:8080\n",
+                        encoding="utf-8",
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("gitconfig:http.*.proxy", cred_check(data)["detail"])
+                    self.assertNotIn("SECRET_HTTP_PROXY", raw)
+
+                with self.subTest(gitconfig="https_proxy"):
+                    h = root / "home-https-proxy"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text(
+                        "[https]\n\tproxy = https://user:SECRET_HTTPS_PROXY@proxy.internal:8443\n",
+                        encoding="utf-8",
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("gitconfig:https.proxy", cred_check(data)["detail"])
+                    self.assertNotIn("SECRET_HTTPS_PROXY", raw)
+
+                with self.subTest(gitconfig="core_gitproxy"):
+                    h = root / "home-core-gitproxy"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text(
+                        "[core]\n\tgitProxy = /tmp/SECRET_GITPROXY_CMD\n",
+                        encoding="utf-8",
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("gitconfig:core.gitproxy", cred_check(data)["detail"])
+                    self.assertNotIn("SECRET_GITPROXY_CMD", raw)
+
+                with self.subTest(gitconfig="m1_0x1f_in_subsection"):
+                    h = root / "home-http-0x1f"
+                    h.mkdir()
+                    (h / ".gitconfig").write_bytes(
+                        b'[http "https://u:SECRET_1F\x1f"]\n\tsslKey = /tmp/SECRET_1F_KEY\n'
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("gitconfig:http.*.invalid", cred_check(data)["detail"])
+                    self.assertNotIn("SECRET_1F", raw)
+
+                with self.subTest(gitconfig="m1_0x1f_sslverify_spoof"):
+                    h = root / "home-http-0x1f-spoof"
+                    h.mkdir()
+                    (h / ".gitconfig").write_bytes(
+                        b'[http "x.sslverify\x1fy"]\n\tsslKey = /tmp/SECRET_SPOOF_KEY\n'
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("gitconfig:http.*.sslkey", cred_check(data)["detail"])
+                    self.assertNotIn("SECRET_SPOOF_KEY", raw)
 
                 with self.subTest(gitconfig="include_path"):
                     h = root / "home-include"

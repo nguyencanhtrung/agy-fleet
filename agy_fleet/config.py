@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+import json
 import os
 import re
+import shutil
 import tempfile
 import tomllib
 from dataclasses import dataclass, field
@@ -21,6 +23,8 @@ class DefaultsConfig:
     image: str = "agy-base:latest"
     agy_binary: str = "~/.local/bin/agy"
     llmyard_home: str = "~/.llmyard"
+    llmyard_package: str | None = None
+    llmyard_node: str = "24"
     state_dir: str = "~/.agy-fleet"
     cpus: float = 2
     memory: str = "4g"
@@ -57,6 +61,68 @@ def expand_path(raw: str) -> Path:
     if not p.is_absolute():
         p = Path.cwd() / p
     return p
+
+
+def _extract_llmyard_bin(pkg_dir: Path) -> str | None:
+    """Validate package.json (name == 'llmyard') and return its existing bin relative path."""
+    pkg_json = pkg_dir / "package.json"
+    if pkg_dir.is_symlink() or not pkg_dir.is_dir():
+        return None
+    if pkg_json.is_symlink() or not pkg_json.is_file():
+        return None
+    try:
+        data = json.loads(pkg_json.read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("name") != "llmyard":
+        return None
+
+    bin_field = data.get("bin")
+    bin_rel: str | None = None
+    if isinstance(bin_field, str):
+        bin_rel = bin_field
+    elif isinstance(bin_field, dict):
+        if isinstance(bin_field.get("llmyard"), str):
+            bin_rel = bin_field["llmyard"]
+        else:
+            for v in bin_field.values():
+                if isinstance(v, str):
+                    bin_rel = v
+                    break
+    if not bin_rel:
+        return None
+
+    pkg_root = pkg_dir.resolve()
+    target = (pkg_root / bin_rel).resolve()
+    if not target.is_relative_to(pkg_root) or not target.is_file():
+        return None
+    return bin_rel
+
+
+def resolve_llmyard_package(configured: str | None = None) -> Path | None:
+    """Resolve and validate the host llmyard package root directory."""
+    if configured:
+        p = expand_path(configured)
+        if _extract_llmyard_bin(p) is not None:
+            return p.resolve()
+        return None
+
+    which_path = shutil.which("llmyard")
+    if not which_path:
+        return None
+    real = Path(which_path).resolve()
+    cur = real if real.is_dir() else real.parent
+    for parent in (cur, *cur.parents):
+        if (parent / "package.json").exists():
+            if _extract_llmyard_bin(parent) is not None:
+                return parent
+            return None
+    return None
+
+
+def resolve_llmyard_bin(pkg_dir: Path) -> str | None:
+    """Return the validated relative bin entrypoint for an llmyard package dir."""
+    return _extract_llmyard_bin(pkg_dir)
 
 
 def validate_slot_name(name: str) -> None:
@@ -213,6 +279,10 @@ def load_config(path: Path) -> FleetConfig:
         image=str(d_raw.get("image", "agy-base:latest")),
         agy_binary=str(d_raw.get("agy_binary", "~/.local/bin/agy")),
         llmyard_home=str(d_raw.get("llmyard_home", "~/.llmyard")),
+        llmyard_package=(
+            str(d_raw["llmyard_package"]) if d_raw.get("llmyard_package") else None
+        ),
+        llmyard_node=str(d_raw.get("llmyard_node", "24")),
         state_dir=str(d_raw.get("state_dir", "~/.agy-fleet")),
         cpus=d_raw.get("cpus", 2),
         memory=str(d_raw.get("memory", "4g")),

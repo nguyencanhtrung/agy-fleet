@@ -21,6 +21,7 @@ from agy_fleet.compose import (
 )
 from agy_fleet.config import (
     load_config,
+    resolve_llmyard_package,
     resolve_worktree_git_dir,
     save_slot_assignment,
 )
@@ -218,7 +219,8 @@ branch = "main"
             )
 
             cfg = load_config(cfg_path)
-            yaml_text = generate_compose(cfg)
+            with patch("agy_fleet.config.shutil.which", return_value=None):
+                yaml_text = generate_compose(cfg)
             proj = compose_project_name(cfg_path)
             f_state = fleet_state_dir(cfg)
             proc = subprocess.run(
@@ -793,6 +795,460 @@ class TestCliLifecycle(unittest.TestCase):
             ):
                 rc = cli._cmd_sync_llmtop(SimpleNamespace(no_scan=True), cfg)
             self.assertEqual(rc, 1)
+
+
+class TestSlotReadiness(unittest.TestCase):
+    def test_ensure_slot_dirs_creates_private_inbox_outbox_and_guards_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "fleet.toml"
+            state_root = root / "state"
+            cfg_path.write_text(
+                f'[defaults]\nstate_dir = "{state_root}"\n\n[slots.a1]\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            cli._ensure_slot_dirs(cfg, ["a1"])
+
+            slot_base = fleet_state_dir(cfg) / "slots" / "a1"
+            for sub in ("antigravity-cli", "inbox", "outbox"):
+                d = slot_base / sub
+                self.assertTrue(d.is_dir())
+                self.assertEqual(d.stat().st_mode & 0o777, 0o700)
+
+            # Symlinked inbox must be rejected
+            outside = root / "outside"
+            outside.mkdir()
+            (slot_base / "inbox").rmdir()
+            (slot_base / "inbox").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                cli._ensure_slot_dirs(cfg, ["a1"])
+
+    def test_compose_mounts_inbox_outbox_mise_cache_and_llmyard_package(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            wt = root / "wt-a1"
+            _init_git_repo(repo)
+            subprocess.run(
+                ["git", "worktree", "add", "-q", "-b", "feat/x", str(wt)],
+                cwd=repo,
+                check=True,
+            )
+            llmyard_home = root / "llmyard-home"
+            (llmyard_home / "state").mkdir(parents=True)
+            llmyard_pkg = root / "llmyard-pkg"
+            (llmyard_pkg / "dist").mkdir(parents=True)
+            (llmyard_pkg / "package.json").write_text(
+                '{"name":"llmyard","bin":"dist/cli.js"}\n', encoding="utf-8"
+            )
+            (llmyard_pkg / "dist" / "cli.js").write_text("// cli\n", encoding="utf-8")
+            agy_bin = root / "agy"
+            agy_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            # Note: compose tests inject llmyard_package="" or explicit path to avoid host PATH dependence.
+            cfg_path = root / "fleet.toml"
+            cfg_path.write_text(
+                f'[defaults]\nstate_dir = "{root / "state"}"\n'
+                f'agy_binary = "{agy_bin}"\n'
+                f'llmyard_home = "{llmyard_home}"\n'
+                f'llmyard_package = "{llmyard_pkg}"\n\n'
+                f'[slots.a1]\nworktree = "{wt}"\n\n[slots.a2]\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            with patch("agy_fleet.config.shutil.which", return_value=None):
+                yaml_text = generate_compose(cfg)
+            f_state = fleet_state_dir(cfg)
+            self.assertIn(f'{f_state / "slots" / "a1" / "inbox"}:/home/dev/inbox:ro', yaml_text)
+            self.assertIn(f'{f_state / "slots" / "a1" / "outbox"}:/home/dev/outbox:rw', yaml_text)
+            # F1: no shared mise cache volume
+            self.assertNotIn("agy-mise-cache", yaml_text)
+            # F4: MISE_TRUSTED_CONFIG_PATHS set in slot env
+            self.assertIn(f'MISE_TRUSTED_CONFIG_PATHS: "{wt.resolve()}"', yaml_text)
+            # F5: LLMYARD_NODE pinned in slot env
+            self.assertIn('LLMYARD_NODE: "24"', yaml_text)
+            self.assertIn(f"{llmyard_pkg.resolve()}:/opt/llmyard:ro", yaml_text)
+            self.assertIn(f"{llmyard_home}:{llmyard_home}:ro", yaml_text)
+
+    def test_resolve_llmyard_package_autodiscovery_and_negative_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "pkg"
+            (pkg / "dist").mkdir(parents=True)
+            (pkg / "package.json").write_text(
+                '{"name":"llmyard","bin":{"llmyard":"dist/cli.js"}}\n', encoding="utf-8"
+            )
+            cli_js = pkg / "dist" / "cli.js"
+            cli_js.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "llmyard").symlink_to(cli_js)
+
+            with patch("agy_fleet.config.shutil.which", return_value=str(bin_dir / "llmyard")):
+                self.assertEqual(resolve_llmyard_package(), pkg.resolve())
+            with patch("agy_fleet.config.shutil.which", return_value=None):
+                self.assertIsNone(resolve_llmyard_package())
+
+            # F6 negative: wrapper script + unrelated ~/package.json -> must NOT mount
+            home_like = root / "home"
+            (home_like / ".local" / "bin").mkdir(parents=True)
+            wrapper = home_like / ".local" / "bin" / "llmyard"
+            wrapper.write_text("#!/bin/sh\n", encoding="utf-8")
+            (home_like / "package.json").write_text('{"name":"unrelated"}\n', encoding="utf-8")
+            with patch("agy_fleet.config.shutil.which", return_value=str(wrapper)):
+                self.assertIsNone(resolve_llmyard_package())
+
+            # F6 negative: name == llmyard but missing bin entry file -> must NOT mount
+            bad_pkg = root / "bad-pkg"
+            bad_pkg.mkdir()
+            (bad_pkg / "package.json").write_text(
+                '{"name":"llmyard","bin":"dist/missing.js"}\n', encoding="utf-8"
+            )
+            self.assertIsNone(resolve_llmyard_package(str(bad_pkg)))
+
+    def test_detect_worktree_toolchain_variants_and_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            wt_mise = root / "wt-mise"
+            wt_mise.mkdir()
+            (wt_mise / "mise.toml").write_text('[tools]\nnode = "20"\n', encoding="utf-8")
+            self.assertEqual(cli.detect_worktree_toolchain(wt_mise), ["mise", "install"])
+
+            wt_tv = root / "wt-tv"
+            wt_tv.mkdir()
+            (wt_tv / ".tool-versions").write_text("python 3.12\n", encoding="utf-8")
+            self.assertEqual(cli.detect_worktree_toolchain(wt_tv), ["mise", "install"])
+
+            wt_nvm = root / "wt-nvm"
+            wt_nvm.mkdir()
+            (wt_nvm / ".nvmrc").write_text("# comment\nv20.11.0\n", encoding="utf-8")
+            (wt_nvm / ".python-version").write_text("3.12.1\n", encoding="utf-8")
+            self.assertEqual(
+                cli.detect_worktree_toolchain(wt_nvm),
+                ["mise", "use", "-g", "node@20.11.0", "python@3.12.1"],
+            )
+
+            # lts/* explicit mapping
+            wt_lts = root / "wt-lts"
+            wt_lts.mkdir()
+            (wt_lts / ".nvmrc").write_text("lts/*\n", encoding="utf-8")
+            self.assertEqual(cli.detect_worktree_toolchain(wt_lts), ["mise", "use", "-g", "node@lts"])
+
+            # engines.node table-driven range & exact version cases
+            wt_pkg = root / "wt-pkg"
+            wt_pkg.mkdir()
+            cases = [
+                ("24.3.1", ["mise", "use", "-g", "node@24.3.1"]),
+                ("v24.3.1", ["mise", "use", "-g", "node@24.3.1"]),
+                ("^22.18.0 || >=24.0.0", ["mise", "use", "-g", "node@24"]),
+                (">=22.18 <23 || >=24", ["mise", "use", "-g", "node@24"]),
+                (">=18 <22.18", ["mise", "use", "-g", "node@18"]),
+                ("~20.11.0", ["mise", "use", "-g", "node@20"]),
+                ("garbage_secret_val", None),
+            ]
+            for raw_expr, expected_cmd in cases:
+                (wt_pkg / "package.json").write_text(
+                    json.dumps({"engines": {"node": raw_expr}}), encoding="utf-8"
+                )
+                self.assertEqual(
+                    cli.detect_worktree_toolchain(wt_pkg),
+                    expected_cmd,
+                    f"engines.node={raw_expr!r}",
+                )
+
+            # FIFO version file reaches post-open fstat check and is refused without blocking
+            wt_fifo = root / "wt-fifo"
+            wt_fifo.mkdir()
+            fifo_path = wt_fifo / ".nvmrc"
+            os.mkfifo(fifo_path)
+            import stat as stat_mod
+            real_lstat = os.lstat
+            fake_reg = os.stat_result((stat_mod.S_IFREG | 0o644, 0, 0, 1, 0, 0, 10, 0, 0, 0))
+            with patch("agy_fleet.cli.os.lstat", side_effect=lambda p: fake_reg if Path(p) == fifo_path else real_lstat(p)):
+                self.assertIsNone(cli.detect_worktree_toolchain(wt_fifo))
+
+            # F3: symlinked version file refused
+            wt_sym = root / "wt-sym"
+            wt_sym.mkdir()
+            secret = root / "secret"
+            secret.write_text("3.12.0\n", encoding="utf-8")
+            (wt_sym / ".python-version").symlink_to(secret)
+            self.assertIsNone(cli.detect_worktree_toolchain(wt_sym))
+
+            # F3: oversize version file refused without echoing content
+            wt_big = root / "wt-big"
+            wt_big.mkdir()
+            (wt_big / ".nvmrc").write_text("SECRET_TOKEN_" + ("x" * 300), encoding="utf-8")
+            self.assertIsNone(cli.detect_worktree_toolchain(wt_big))
+
+            # F3: invalid version content refused without echoing content
+            wt_bad = root / "wt-bad"
+            wt_bad.mkdir()
+            (wt_bad / ".python-version").write_text("https://user:ghp_secret@github.com", encoding="utf-8")
+            import io
+            from contextlib import redirect_stderr
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                res = cli.detect_worktree_toolchain(wt_bad)
+            self.assertIsNone(res)
+            self.assertNotIn("ghp_secret", buf.getvalue())
+
+    def test_assign_and_up_install_trusted_toolchain_and_llmyard_node(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            wt = root / "wt-a1"
+            _init_git_repo(repo)
+            subprocess.run(
+                ["git", "worktree", "add", "-q", "-b", "feat/tc", str(wt)],
+                cwd=repo,
+                check=True,
+            )
+            (wt / "mise.toml").write_text('[tools]\nnode = "20"\n', encoding="utf-8")
+            llmyard_pkg = root / "llmyard-pkg"
+            (llmyard_pkg / "dist").mkdir(parents=True)
+            (llmyard_pkg / "package.json").write_text(
+                '{"name":"llmyard","bin":"dist/cli.js"}\n', encoding="utf-8"
+            )
+            (llmyard_pkg / "dist" / "cli.js").write_text("// cli\n", encoding="utf-8")
+
+            cfg_path = root / "fleet.toml"
+            cfg_path.write_text(
+                f'[defaults]\nstate_dir = "{root / "state"}"\n'
+                f'llmyard_package = "{llmyard_pkg}"\nllmyard_node = "24"\n\n[slots.a1]\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, *, capture=False, check=True):
+                calls.append(cmd)
+                if "inspect" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, "", "Error: No such container")
+                if "exec" in cmd and "mise" in cmd and "install" in cmd and "node@24" not in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, "", "network error")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            args = SimpleNamespace(
+                slot="a1", worktree=str(wt), repo=None, branch=None, force=False, allow_primary=False
+            )
+            with patch.object(cli, "_run", side_effect=fake_run):
+                rc = cli._cmd_assign(args, cfg)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(load_config(cfg_path).slots["a1"].worktree, str(wt.resolve()))
+            # F4: MISE_TRUSTED_CONFIG_PATHS passed to exec
+            self.assertTrue(
+                any(
+                    "exec" in c and f"MISE_TRUSTED_CONFIG_PATHS={wt.resolve()}" in c and "mise" in c
+                    for c in calls
+                )
+            )
+            # F5: pinned llmyard node installed on assign and up
+            self.assertTrue(any("exec" in c and "node@24" in c for c in calls))
+            # L1: safe.directory configured for main repo toplevel on assign
+            main_repo_str = str(repo.resolve())
+            self.assertTrue(
+                any(
+                    "exec" in c
+                    and "git" in c
+                    and "safe.directory" in c
+                    and main_repo_str in c
+                    and "*" not in c
+                    for c in calls
+                )
+            )
+
+            up_calls: list[list[str]] = []
+            with patch.object(cli, "_run", side_effect=lambda c, **kw: (up_calls.append(c), subprocess.CompletedProcess(c, 0, "", ""))[1]):
+                rc_up = cli._cmd_up(SimpleNamespace(slot="a1"), cfg)
+            self.assertEqual(rc_up, 0)
+            self.assertTrue(any("exec" in c and "node@24" in c for c in up_calls))
+            # L1: safe.directory configured on up when worktree is assigned
+            self.assertTrue(
+                any(
+                    "exec" in c
+                    and "git" in c
+                    and "safe.directory" in c
+                    and main_repo_str in c
+                    and "*" not in c
+                    for c in up_calls
+                )
+            )
+
+    def test_verify_pass_and_all_failure_modes_r2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            wt = root / "wt-a1"
+            wt_other = root / "wt-other"
+            _init_git_repo(repo)
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "feat/v1", str(wt)], cwd=repo, check=True)
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "feat/v2", str(wt_other)], cwd=repo, check=True)
+
+            llmyard_home = root / "llmyard-home"
+            (llmyard_home / "state").mkdir(parents=True)
+            llmyard_pkg = root / "llmyard-pkg"
+            (llmyard_pkg / "dist").mkdir(parents=True)
+            (llmyard_pkg / "package.json").write_text(
+                '{"name":"llmyard","bin":"dist/cli.js"}\n', encoding="utf-8"
+            )
+            (llmyard_pkg / "dist" / "cli.js").write_text("// cli\n", encoding="utf-8")
+            agy_bin = root / "agy"
+            agy_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            cfg_path = root / "fleet.toml"
+            cfg_path.write_text(
+                f'[defaults]\nstate_dir = "{root / "state"}"\n'
+                f'agy_binary = "{agy_bin}"\n'
+                f'llmyard_home = "{llmyard_home}"\n'
+                f'llmyard_package = "{llmyard_pkg}"\n\n'
+                f'[slots.a1]\nworktree = "{wt.resolve()}"\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            proj = compose_project_name(cfg_path)
+            slot_base = fleet_state_dir(cfg) / "slots" / "a1"
+            common_git = (repo / ".git").resolve()
+
+            good_mounts = [
+                {"Type": "volume", "Name": f"{proj}_agy-home-a1", "Destination": "/home/dev", "RW": True},
+                {"Type": "bind", "Source": str(slot_base / "antigravity-cli"), "Destination": "/home/dev/.gemini/antigravity-cli", "RW": True},
+                {"Type": "bind", "Source": str(slot_base / "inbox"), "Destination": "/home/dev/inbox", "RW": False},
+                {"Type": "bind", "Source": str(slot_base / "outbox"), "Destination": "/home/dev/outbox", "RW": True},
+                {"Type": "bind", "Source": str(agy_bin), "Destination": "/usr/local/bin/agy", "RW": False},
+                {"Type": "bind", "Source": str(wt.resolve()), "Destination": str(wt.resolve()), "RW": True},
+                {"Type": "bind", "Source": str(wt.resolve() / ".git"), "Destination": str(wt.resolve() / ".git"), "RW": False},
+                {"Type": "bind", "Source": str(common_git), "Destination": str(common_git), "RW": False},
+                {"Type": "bind", "Source": str(llmyard_home), "Destination": str(llmyard_home), "RW": False},
+                {"Type": "bind", "Source": str(llmyard_pkg), "Destination": "/opt/llmyard", "RW": False},
+            ]
+
+            def make_inspect(state_running=True, mounts=None, env=None, host_cfg=None, rc=0, stdout_override=None):
+                if stdout_override is not None:
+                    return subprocess.CompletedProcess(["docker"], rc, stdout_override, "err" if rc else "")
+                payload = [{
+                    "State": {"Running": state_running},
+                    "Config": {"Env": env or ["GIT_OPTIONAL_LOCKS=0"]},
+                    "HostConfig": host_cfg or {"Privileged": False, "CapAdd": None, "Devices": None, "NetworkMode": "bridge", "PidMode": ""},
+                    "Mounts": good_mounts if mounts is None else mounts,
+                }]
+                return subprocess.CompletedProcess(["docker"], rc, json.dumps(payload), "")
+
+            import io
+            from contextlib import redirect_stdout
+
+            def run_verify(inspect_proc, exec_proc=None, slot="a1", worktree=str(wt), as_json=True):
+                exec_cmds: list[list[str]] = []
+                def _fake(cmd, *, capture=False, check=True):
+                    if "inspect" in cmd:
+                        self.assertIn("--type", cmd)
+                        self.assertIn("container", cmd)
+                        return inspect_proc
+                    if "exec" in cmd:
+                        exec_cmds.append(cmd)
+                        return exec_proc or subprocess.CompletedProcess(cmd, 0, "", "")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                buf = io.StringIO()
+                with patch.object(cli, "_run", side_effect=_fake), redirect_stdout(buf):
+                    rc = cli._cmd_verify(SimpleNamespace(slot=slot, worktree=worktree, json=as_json), cfg)
+                data = json.loads(buf.getvalue()) if as_json else buf.getvalue()
+                return rc, data, exec_cmds
+
+            def failed_names(data):
+                return {c["name"] for c in data["checks"] if not c["passed"]}
+
+            # 1. Pass + /bin/sh absolute path check
+            rc, data, exec_cmds = run_verify(make_inspect())
+            self.assertEqual(rc, 0)
+            self.assertTrue(data["passed"])
+            self.assertIn("/bin/sh", exec_cmds[0])
+
+            # 2. Target mismatch
+            rc, data, _ = run_verify(make_inspect(), worktree=str(wt_other))
+            self.assertEqual(rc, 1)
+            self.assertIn("target", failed_names(data))
+
+            # 3. Invalid inspect JSON
+            rc, data, _ = run_verify(make_inspect(stdout_override="{bad json"))
+            self.assertEqual(rc, 1)
+            self.assertIn("container", failed_names(data))
+
+            # 4. Wrong source, wrong type, wrong volume name
+            bad_src = [{**m, "Source": "/tmp/evil"} if m["Destination"] == "/home/dev/inbox" else m for m in good_mounts]
+            rc, data, _ = run_verify(make_inspect(mounts=bad_src))
+            self.assertEqual(rc, 1)
+            self.assertIn("mounts", failed_names(data))
+
+            bad_type = [{**m, "Type": "bind", "Source": "/tmp/x"} if m["Destination"] == "/home/dev" else m for m in good_mounts]
+            rc, data, _ = run_verify(make_inspect(mounts=bad_type))
+            self.assertEqual(rc, 1)
+            self.assertIn("mounts", failed_names(data))
+
+            bad_vol = [{**m, "Name": "other_vol"} if m["Destination"] == "/home/dev" else m for m in good_mounts]
+            rc, data, _ = run_verify(make_inspect(mounts=bad_vol))
+            self.assertEqual(rc, 1)
+            self.assertIn("mounts", failed_names(data))
+
+            # 5. F2: inspect Config.Env has token while exec probe reports clean -> FAIL credentials
+            rc, data, _ = run_verify(make_inspect(env=["GH_TOKEN=ghp_123"]), exec_proc=subprocess.CompletedProcess(["docker"], 0, "", ""))
+            self.assertEqual(rc, 1)
+            self.assertIn("credentials", failed_names(data))
+
+            # 6. HostConfig privileged -> FAIL security
+            rc, data, _ = run_verify(make_inspect(host_cfg={"Privileged": True}))
+            self.assertEqual(rc, 1)
+            self.assertIn("security", failed_names(data))
+
+            # 7. Unknown slot with --json still emits JSON and returns 1
+            rc, data, _ = run_verify(make_inspect(), slot="unknown-slot")
+            self.assertEqual(rc, 1)
+            self.assertFalse(data["passed"])
+
+            # 8. Docker missing (FileNotFoundError) with --json emits JSON and returns 1
+            buf = io.StringIO()
+            with patch.object(cli, "_run", side_effect=FileNotFoundError("docker")), redirect_stdout(buf):
+                rc = cli._cmd_verify(SimpleNamespace(slot="a1", worktree=str(wt), json=True), cfg)
+            self.assertEqual(rc, 1)
+            self.assertFalse(json.loads(buf.getvalue())["passed"])
+
+            # 9. Container not running -> container
+            rc, data, _ = run_verify(make_inspect(state_running=False))
+            self.assertEqual(rc, 1)
+            self.assertIn("container", failed_names(data))
+
+            # 10. docker inspect exits non-zero -> container
+            rc, data, _ = run_verify(make_inspect(rc=1, stdout_override=""))
+            self.assertEqual(rc, 1)
+            self.assertIn("container", failed_names(data))
+
+            # 11. RW flag mismatch on common .git -> mounts
+            rw_git = [{**m, "RW": True} if m["Destination"] == str(common_git) else m for m in good_mounts]
+            rc, data, _ = run_verify(make_inspect(mounts=rw_git))
+            self.assertEqual(rc, 1)
+            self.assertIn("mounts", failed_names(data))
+
+            # 12. Unexpected extra mount -> mounts
+            extra_mounts = [*good_mounts, {"Type": "bind", "Source": "/x", "Destination": "/home/dev/.ssh", "RW": False}]
+            rc, data, _ = run_verify(make_inspect(mounts=extra_mounts))
+            self.assertEqual(rc, 1)
+            self.assertIn("mounts", failed_names(data))
+
+            # 13. Missing required mount (/home/dev/inbox) -> mounts
+            missing_inbox = [m for m in good_mounts if m["Destination"] != "/home/dev/inbox"]
+            rc, data, _ = run_verify(make_inspect(mounts=missing_inbox))
+            self.assertEqual(rc, 1)
+            self.assertIn("mounts", failed_names(data))
+
+            # 14. Home credential file found by exec probe -> credentials
+            rc, data, _ = run_verify(
+                make_inspect(),
+                exec_proc=subprocess.CompletedProcess(["docker"], 1, " file:/home/dev/.git-credentials", ""),
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("credentials", failed_names(data))
 
 
 if __name__ == "__main__":

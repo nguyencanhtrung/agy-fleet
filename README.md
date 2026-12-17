@@ -4,10 +4,11 @@ Isolated multi-account container runner for Antigravity CLI (`agy`), designed fo
 
 ## Architecture
 
-- **1 Slot = 1 Isolated Container & State:** Each slot has its own Docker volume (`agy-fleet-<hash>_agy-home-<slot>`) and state dir (`~/.agy-fleet/<fleet-id>/slots/<slot>/antigravity-cli`) for manual `agy login --no-browser`. No OAuth token extraction or rotation.
+- **1 Slot = 1 Isolated Container & State:** Each slot has its own Docker volume (`agy-fleet-<hash>_agy-home-<slot>`) and private (`0700`) host dirs under `~/.agy-fleet/<fleet-id>/slots/<slot>/`: `antigravity-cli` (manual `agy login --no-browser`), `inbox` (mounted `:ro` at `/home/dev/inbox`), and `outbox` (mounted `:rw` at `/home/dev/outbox`). No OAuth token extraction or rotation.
 - **Orchestrator Mode (default):** Mounts exactly one host git worktree (`:rw`), its `.git` pointer file (`:ro`), and the common `.git` dir (`:ro`, `GIT_OPTIONAL_LOCKS=0`). Agents edit code directly without modifying local Git metadata or pushing (no host SSH keys/credentials mounted).
 - **Standalone Mode (VPS):** Uses a per-slot `/work` volume and clones via `--repo` / `--branch` (requires repo SSH/Git credentials).
-- **Integrations:** Mounts `~/.llmyard` read-only, including `~/.llmyard/state` (only the host orchestrator writes state); `sync-llmtop` incrementally copies `transcript.jsonl` to `~/.gemini/antigravity-cli/brain/` (never tokens or DBs) and runs `llmtop scan` if available. Supports Docker Engine and Kiri (`docker_context = "kiri"`).
+- **Toolchain & Per-Slot `mise`:** The `agy-base` image includes `make` and `build-essential`, plus `mise` installing into each slot's own home volume (`/home/dev/.local/share/mise` inside `agy-home-<slot>`, superseding shared caching so one slot cannot plant shims for another). On `assign`, `MISE_TRUSTED_CONFIG_PATHS` is set to the worktree and declared tools (`mise.toml`, `.mise.toml`, `.tool-versions`, `.nvmrc`, `.node-version`, `package.json` `engines.node`, `.python-version`) are installed and exposed on `PATH` via `/home/dev/.local/share/mise/shims` for `run`/`shell`.
+- **Integrations:** Mounts `~/.llmyard` read-only, including `~/.llmyard/state` (only the host orchestrator writes state). Also mounts the validated host `llmyard` package (`package.json` `name == "llmyard"` and existing `bin` entry) read-only at `/opt/llmyard` (configured via `llmyard_package` or auto-detected from `llmyard` on `PATH`), installs `llmyard_node` (default `"24"`) on `assign`/`up`, and exposes `/usr/local/bin/llmyard` using `mise exec node@<pinned>`. `sync-llmtop` incrementally copies `transcript.jsonl` to `~/.gemini/antigravity-cli/brain/` (never tokens or DBs) and runs `llmtop scan` if available. Supports Docker Engine and Kiri (`docker_context = "kiri"`).
 
 > **TOS Note:** Uses unmodified official `agy` binaries with manual per-slot sign-in. Keep accounts out of a shared Google One Family Group to maintain separate quota pools.
 
@@ -44,7 +45,10 @@ git worktree add ~/worktrees/my-repo/feat-issue-2 -b feat/issue-2
 agy-fleet assign a1 ~/worktrees/my-repo/feat-issue-1
 agy-fleet assign a2 ~/worktrees/my-repo/feat-issue-2
 
-# 2. Run Coder / Reviewer in parallel Herdr panes (or headless with -p)
+# 2. Verify slot target, live mounts, and credential isolation before launch
+agy-fleet verify a1 --worktree ~/worktrees/my-repo/feat-issue-1
+
+# 3. Run Coder / Reviewer in parallel Herdr panes (or headless with -p)
 agy-fleet run a1 -- --model gemini-4-hydrogen-medium --mode accept-edits
 agy-fleet run a2 -- --model gemini-4-hydrogen-medium --mode plan
 
@@ -89,9 +93,10 @@ agy-fleet shell a1
 | `build [--no-cache]` | Rebuild `agy-base` image |
 | `up [slot]` / `down [slot]` | Start or stop all (or one) slot containers |
 | `login <slot>` / `logout <slot>` | Run `agy login --no-browser` or `agy logout` in slot |
-| `assign <slot> <worktree> [--force]` | Mount host linked worktree (`:rw`, `.git` pointer `:ro`, common `.git` `:ro`) |
+| `assign <slot> <worktree> [--force]` | Mount host linked worktree (`:rw`, `.git` pointer `:ro`, common `.git` `:ro`) and install declared toolchain |
 | `assign <slot> --repo <r> [--branch <b>]` | Clone/checkout repo in standalone `/work` volume |
 | `unassign <slot> [--expect-worktree <wt>]` | Remove worktree/repo mount from slot |
+| `verify <slot> --worktree <wt> [--json]` | Verify slot target, live mount allowlist, and no Git host credentials (fail-closed) |
 | `run <slot> [-- <agy-args...>]` | Execute `agy` in slot (auto TTY / non-TTY) |
 | `shell <slot>` | Open interactive bash in slot `working_dir` |
 | `status [--json]` | Show container state, login status, target, and `llmyard` mount |
@@ -99,6 +104,13 @@ agy-fleet shell a1
 | `sync-llmtop [--no-scan]` | Sync slot transcripts to host `agy` dir and run `llmtop scan` |
 | `rm <slot> [--purge] [--yes]` | Remove container (and volumes/state with `--purge`) |
 | `doctor` | Verify runtime, binaries, state dir permissions (`0700`), and worktrees |
+
+## Slot Readiness Details
+
+- **Inbox / Outbox:** `assign` and `up` create `inbox/` and `outbox/` (`0700`) under `~/.agy-fleet/<fleet-id>/slots/<slot>/`, mounted at `/home/dev/inbox` (`:ro`) for host briefs and `/home/dev/outbox` (`:rw`) for agent reports. Because `outbox` is coder-writable, host readers must use no-follow reads (`O_NOFOLLOW` / reject symlinks) to avoid following container-created symlinks.
+- **Pre-launch Verification (`verify`):** Checks (1) slot target matches `--worktree`, (2) container is running (`docker inspect --type container`), (3) `HostConfig` has no `privileged`, `cap_add`, `devices`, or host `network`/`pid` overrides, (4) every live mount matches the config-derived allowlist with exact `:ro`/`:rw` flags, and (5) host-inspected `Config.Env` plus `/bin/sh` home-file probe find no `GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `~/.git-credentials`, `~/.netrc`, or `gh`/`glab` auth configs. Exits `0` only if all checks pass (always emits JSON on failure when `--json` is set).
+- **Toolchain Auto-Install:** On `assign <slot> <worktree>`, `agy-fleet` sets `MISE_TRUSTED_CONFIG_PATHS=<worktree>` and detects `mise.toml` / `.mise.toml` / `.tool-versions` (runs `mise install`), or `.nvmrc` / `.node-version` / `package.json` `engines.node` / `.python-version` (validated regular files only, `<=256B`, runs `mise use -g` without modifying the worktree). Install failures warn without rolling back the assignment.
+- **`llmyard` Read-Only:** Set `llmyard_package` (or keep `llmyard` on host `PATH`) and optional `llmyard_node` (default `"24"`) in `[defaults]`. `assign`/`up` installs `node@<llmyard_node>` per slot; `/usr/local/bin/llmyard` runs `mise exec node@<pinned> -- node /opt/llmyard/<bin>` (`LLMYARD_HOME` and `state/` stay `:ro`).
 
 ## Security & Known Limits
 

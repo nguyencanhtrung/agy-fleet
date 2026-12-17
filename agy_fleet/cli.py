@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -26,6 +27,7 @@ from .config import (
     expand_path,
     fleet_lock,
     load_config,
+    resolve_llmyard_package,
     resolve_worktree_git_dir,
     save_slot_assignment,
 )
@@ -73,11 +75,25 @@ def _run(
 
 def _ensure_slot_dirs(cfg: FleetConfig, slots: list[str] | None = None) -> None:
     state_dir = fleet_state_dir(cfg)
+    if state_dir.is_symlink():
+        raise ValueError(f"Symlinked state directory is not allowed: {state_dir}")
+    slots_parent = state_dir / "slots"
+    if slots_parent.is_symlink():
+        raise ValueError(f"Symlinked slots directory is not allowed: {slots_parent}")
+
     target_slots = slots if slots is not None else list(cfg.slots.keys())
     for slot in target_slots:
-        agy_dir = state_dir / "slots" / slot / "antigravity-cli"
-        agy_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(agy_dir, 0o700)
+        slot_root = slots_parent / slot
+        if slot_root.is_symlink():
+            raise ValueError(f"Symlinked slot directory is not allowed: {slot_root}")
+        for sub in ("antigravity-cli", "inbox", "outbox"):
+            d = slot_root / sub
+            if d.is_symlink():
+                raise ValueError(f"Symlinked slot directory is not allowed: {d}")
+            d.mkdir(parents=True, exist_ok=True)
+            if d.is_symlink() or not d.is_dir():
+                raise ValueError(f"Invalid slot directory: {d}")
+            os.chmod(d, 0o700)
 
 
 def _write_compose(cfg: FleetConfig) -> Path:
@@ -192,6 +208,248 @@ def _build_image(cfg: FleetConfig, no_cache: bool = False) -> None:
     _run(cmd)
 
 
+_MAX_VERSION_FILE_BYTES = 256
+_MAX_PACKAGE_JSON_BYTES = 65536
+_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+_LTS_NAMED_RE = re.compile(r"^lts/([A-Za-z0-9][A-Za-z0-9._-]*)$")
+
+
+def _read_regular_text(path: Path, max_bytes: int) -> str | None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        print(f"Warning: unable to stat {path.name}", file=sys.stderr)
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        print(f"Warning: ignoring non-regular or symlinked {path.name}", file=sys.stderr)
+        return None
+    if st.st_size > max_bytes:
+        print(f"Warning: ignoring oversized {path.name}", file=sys.stderr)
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        print(f"Warning: unable to open {path.name}", file=sys.stderr)
+        return None
+    try:
+        fst = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        print(f"Warning: unable to stat {path.name}", file=sys.stderr)
+        return None
+    if not stat.S_ISREG(fst.st_mode):
+        print(f"Warning: ignoring non-regular {path.name}", file=sys.stderr)
+        os.close(fd)
+        return None
+    if fst.st_size > max_bytes:
+        print(f"Warning: ignoring oversized {path.name}", file=sys.stderr)
+        os.close(fd)
+        return None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            raw = f.read(max_bytes + 1)
+    except OSError:
+        print(f"Warning: unable to read {path.name}", file=sys.stderr)
+        return None
+    if len(raw) > max_bytes:
+        print(f"Warning: ignoring oversized {path.name}", file=sys.stderr)
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def _read_version_file(
+    path: Path, *, strip_v: bool = False, allow_lts: bool = False
+) -> str | None:
+    text = _read_regular_text(path, _MAX_VERSION_FILE_BYTES)
+    if text is None:
+        return None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if allow_lts:
+            if line in {"lts/*", "lts"}:
+                return "lts"
+            if _LTS_NAMED_RE.match(line):
+                return line
+        if strip_v and re.match(r"^v\d", line):
+            line = line[1:]
+        if not _VERSION_RE.match(line):
+            print(f"Warning: ignoring invalid version in {path.name}", file=sys.stderr)
+            return None
+        return line
+    return None
+
+
+def _read_package_json_node(path: Path) -> str | None:
+    text = _read_regular_text(path, _MAX_PACKAGE_JSON_BYTES)
+    if text is None:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    engines = data.get("engines")
+    if not isinstance(engines, dict):
+        return None
+    raw_node = engines.get("node")
+    if not isinstance(raw_node, str):
+        return None
+    raw = raw_node.strip()
+    m_exact = re.fullmatch(r"v?(\d+(?:\.\d+(?:\.\d+)?)?)", raw)
+    if m_exact:
+        ver = m_exact.group(1)
+        return ver if _VERSION_RE.match(ver) else None
+
+    lower_bounds: list[tuple[int, int, int]] = []
+    for clause in raw.split("||"):
+        for m in re.finditer(r"(<=|<|>=|>|\^|~|=)?\s*v?(\d+(?:\.\d+(?:\.\d+)?)?)", clause):
+            op = m.group(1) or ""
+            if op in {"<", "<="}:
+                continue
+            parts = [int(p) for p in m.group(2).split(".")]
+            while len(parts) < 3:
+                parts.append(0)
+            lower_bounds.append((parts[0], parts[1], parts[2]))
+
+    if not lower_bounds:
+        print("Warning: ignoring invalid engines.node in package.json", file=sys.stderr)
+        return None
+    best = max(lower_bounds)
+    return str(best[0])
+
+
+def detect_worktree_toolchain(worktree: Path) -> list[str] | None:
+    """Detect declared toolchain in worktree and return mise command to install it."""
+    if any(
+        (worktree / name).is_file()
+        for name in ("mise.toml", ".mise.toml", ".tool-versions")
+    ):
+        return ["mise", "install"]
+
+    tools: list[str] = []
+    node_ver = (
+        _read_version_file(worktree / ".nvmrc", strip_v=True, allow_lts=True)
+        or _read_version_file(worktree / ".node-version", strip_v=True, allow_lts=True)
+        or _read_package_json_node(worktree / "package.json")
+    )
+    if node_ver:
+        tools.append(f"node@{node_ver}")
+
+    py_ver = _read_version_file(worktree / ".python-version")
+    if py_ver:
+        tools.append(f"python@{py_ver}")
+
+    if tools:
+        return ["mise", "use", "-g", *tools]
+    return None
+
+
+def _install_worktree_toolchain(cfg: FleetConfig, slot: str, worktree: Path) -> None:
+    cmd = detect_worktree_toolchain(worktree)
+    if not cmd:
+        return
+    svc = service_name(slot)
+    try:
+        proc = _run(
+            [
+                *_compose_base(cfg),
+                "exec",
+                "-T",
+                "-e",
+                f"MISE_TRUSTED_CONFIG_PATHS={worktree}",
+                svc,
+                *cmd,
+            ],
+            capture=True,
+            check=False,
+        )
+    except Exception as exc:
+        print(
+            f"Warning: toolchain install failed for slot {slot!r}: {exc}",
+            file=sys.stderr,
+        )
+        return
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+        print(
+            f"Warning: toolchain install failed for slot {slot!r}: {err}",
+            file=sys.stderr,
+        )
+
+
+def _install_llmyard_node(cfg: FleetConfig, slot: str) -> None:
+    if resolve_llmyard_package(cfg.defaults.llmyard_package) is None:
+        return
+    svc = service_name(slot)
+    node_spec = f"node@{cfg.defaults.llmyard_node}"
+    try:
+        proc = _run(
+            [*_compose_base(cfg), "exec", "-T", svc, "mise", "install", node_spec],
+            capture=True,
+            check=False,
+        )
+    except Exception as exc:
+        print(
+            f"Warning: llmyard node install ({node_spec}) failed for slot {slot!r}: {exc}",
+            file=sys.stderr,
+        )
+        return
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+        print(
+            f"Warning: llmyard node install ({node_spec}) failed for slot {slot!r}: {err}",
+            file=sys.stderr,
+        )
+
+
+def _configure_safe_directory(cfg: FleetConfig, slot: str, worktree: Path) -> None:
+    try:
+        common_git = resolve_worktree_git_dir(worktree)
+    except ValueError as exc:
+        print(
+            f"Warning: unable to configure safe.directory for slot {slot!r}: {exc}",
+            file=sys.stderr,
+        )
+        return
+    main_repo = common_git.parent if common_git.name == ".git" else common_git
+    svc = service_name(slot)
+    try:
+        proc = _run(
+            [
+                *_compose_base(cfg),
+                "exec",
+                "-T",
+                svc,
+                "git",
+                "config",
+                "--global",
+                "--replace-all",
+                "safe.directory",
+                str(main_repo),
+            ],
+            capture=True,
+            check=False,
+        )
+    except Exception as exc:
+        print(
+            f"Warning: failed to configure safe.directory for slot {slot!r}: {exc}",
+            file=sys.stderr,
+        )
+        return
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+        print(
+            f"Warning: failed to configure safe.directory for slot {slot!r}: {err}",
+            file=sys.stderr,
+        )
+
+
 def _sync_standalone_repo(cfg: FleetConfig, slot_name: str) -> None:
     slot = cfg.slots[slot_name]
     if not slot.repo:
@@ -266,6 +524,9 @@ def _cmd_up(args: argparse.Namespace, cfg: FleetConfig) -> int:
         for s in slots:
             if cfg.slots[s].repo and not cfg.slots[s].worktree:
                 _sync_standalone_repo(cfg, s)
+            if cfg.slots[s].worktree:
+                _configure_safe_directory(cfg, s, expand_path(cfg.slots[s].worktree).resolve())
+            _install_llmyard_node(cfg, s)
     return 0
 
 
@@ -376,6 +637,11 @@ def _cmd_assign(args: argparse.Namespace, cfg: FleetConfig) -> int:
                 cfg, args.slot, old_toml, old_compose, prior_state, runtime_touched
             )
             raise
+
+        if args.worktree:
+            _configure_safe_directory(new_cfg, args.slot, wt_resolved)
+            _install_worktree_toolchain(new_cfg, args.slot, wt_resolved)
+        _install_llmyard_node(new_cfg, args.slot)
 
     print(f"Assigned slot {args.slot!r}.")
     return 0
@@ -676,6 +942,349 @@ def _cmd_rm(args: argparse.Namespace, cfg: FleetConfig) -> int:
         return 0
 
 
+_FORBIDDEN_ENV_VARS = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GITLAB_TOKEN",
+    "GITLAB_ACCESS_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+)
+
+_CRED_PROBE_SCRIPT = """
+bad=""
+for v in GH_TOKEN GITHUB_TOKEN GITLAB_TOKEN GITLAB_ACCESS_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; do
+  eval "val=\\${$v:-}"
+  if [ -n "$val" ]; then
+    bad="$bad env:$v"
+  fi
+done
+xdg="${XDG_CONFIG_HOME:-$HOME/.config}"
+for f in "$HOME/.git-credentials" "$HOME/.netrc" "$xdg/git/credentials" "$xdg/gh/hosts.yml" "$xdg/glab-cli/config.yml" "$xdg/glab-cli/hosts.yml"; do
+  if [ -e "$f" ]; then
+    bad="$bad file:$f"
+  fi
+done
+if [ -n "$bad" ]; then
+  echo "$bad"
+  exit 1
+fi
+""".strip()
+
+
+def _expected_slot_mounts(
+    cfg: FleetConfig,
+    slot: str,
+    worktree: Path,
+    common_git: Path,
+) -> list[dict[str, object]]:
+    proj = _compose_project(cfg)
+    state_dir = fleet_state_dir(cfg)
+    slot_base = state_dir / "slots" / slot
+    agy_bin = expand_path(cfg.defaults.agy_binary)
+    llmyard_home = expand_path(cfg.defaults.llmyard_home)
+    llmyard_pkg = resolve_llmyard_package(cfg.defaults.llmyard_package)
+
+    expected: list[dict[str, object]] = [
+        {"type": "volume", "name": f"{proj}_agy-home-{slot}", "dest": "/home/dev", "rw": True},
+        {
+            "type": "bind",
+            "source": str(slot_base / "antigravity-cli"),
+            "dest": "/home/dev/.gemini/antigravity-cli",
+            "rw": True,
+        },
+        {
+            "type": "bind",
+            "source": str(slot_base / "inbox"),
+            "dest": "/home/dev/inbox",
+            "rw": False,
+        },
+        {
+            "type": "bind",
+            "source": str(slot_base / "outbox"),
+            "dest": "/home/dev/outbox",
+            "rw": True,
+        },
+        {
+            "type": "bind",
+            "source": str(agy_bin),
+            "dest": "/usr/local/bin/agy",
+            "rw": False,
+        },
+        {
+            "type": "bind",
+            "source": str(worktree),
+            "dest": str(worktree),
+            "rw": True,
+        },
+        {
+            "type": "bind",
+            "source": str(common_git),
+            "dest": str(common_git),
+            "rw": False,
+        },
+    ]
+
+    if (worktree / ".git").is_file():
+        expected.append(
+            {
+                "type": "bind",
+                "source": str(worktree / ".git"),
+                "dest": str(worktree / ".git"),
+                "rw": False,
+            }
+        )
+    if llmyard_home.is_dir():
+        expected.append(
+            {
+                "type": "bind",
+                "source": str(llmyard_home),
+                "dest": str(llmyard_home),
+                "rw": False,
+            }
+        )
+    if llmyard_pkg is not None:
+        expected.append(
+            {
+                "type": "bind",
+                "source": str(llmyard_pkg),
+                "dest": "/opt/llmyard",
+                "rw": False,
+            }
+        )
+    return expected
+
+
+def _verify_mounts(
+    mounts: list[object], expected: list[dict[str, object]]
+) -> tuple[bool, str]:
+    expected_by_dest = {str(item["dest"]): item for item in expected}
+    matched: set[str] = set()
+    errored_dests: set[str] = set()
+    errors: list[str] = []
+
+    for m in mounts:
+        if not isinstance(m, dict):
+            errors.append(f"invalid mount entry: {m!r}")
+            continue
+        dest = str(m.get("Destination", ""))
+        exp = expected_by_dest.get(dest)
+        if exp is None:
+            errors.append(f"unexpected mount {dest!r}")
+            continue
+
+        m_type = m.get("Type")
+        m_rw = bool(m.get("RW"))
+        if m_type != exp["type"]:
+            errored_dests.add(dest)
+            errors.append(f"mount {dest!r} type {m_type!r} != {exp['type']!r}")
+            continue
+        if m_rw != bool(exp["rw"]):
+            errored_dests.add(dest)
+            errors.append(f"mount {dest!r} RW={m_rw} != {bool(exp['rw'])}")
+            continue
+        if exp["type"] == "volume":
+            if m.get("Name") != exp["name"]:
+                errored_dests.add(dest)
+                errors.append(
+                    f"mount {dest!r} volume {m.get('Name')!r} != {exp['name']!r}"
+                )
+                continue
+        else:
+            actual_src = str(Path(str(m.get("Source", ""))).resolve())
+            exp_src = str(Path(str(exp["source"])).resolve())
+            if actual_src != exp_src:
+                errored_dests.add(dest)
+                errors.append(f"mount {dest!r} source {actual_src!r} != {exp_src!r}")
+                continue
+        matched.add(dest)
+
+    for dest in expected_by_dest:
+        if dest not in matched and dest not in errored_dests:
+            errors.append(f"missing required mount {dest!r}")
+
+    if errors:
+        return False, "; ".join(errors)
+    return True, f"{len(expected)} mount(s) verified"
+
+
+def _verify_host_config_security(host_cfg: object) -> tuple[bool, str]:
+    if not isinstance(host_cfg, dict):
+        return False, "missing HostConfig in docker inspect"
+    issues: list[str] = []
+    if host_cfg.get("Privileged"):
+        issues.append("privileged=true")
+    cap_add = host_cfg.get("CapAdd")
+    if cap_add:
+        issues.append(f"cap_add={cap_add!r}")
+    devices = host_cfg.get("Devices")
+    if devices:
+        issues.append(f"devices={devices!r}")
+    if host_cfg.get("NetworkMode") == "host":
+        issues.append("network_mode=host")
+    if host_cfg.get("PidMode") == "host":
+        issues.append("pid_mode=host")
+    if issues:
+        return False, "; ".join(issues)
+    return True, "no privileged/host-namespace/device/cap overrides"
+
+
+def _verify_inspect_env(config_obj: object) -> list[str]:
+    if not isinstance(config_obj, dict):
+        return []
+    raw_env = config_obj.get("Env")
+    if not isinstance(raw_env, list):
+        return []
+    found: list[str] = []
+    for entry in raw_env:
+        if not isinstance(entry, str) or "=" not in entry:
+            continue
+        k, v = entry.split("=", 1)
+        if k in _FORBIDDEN_ENV_VARS and v:
+            found.append(f"env:{k}")
+    return found
+
+
+def _emit_verify_result(
+    args: argparse.Namespace,
+    worktree_str: str,
+    checks: list[dict[str, object]],
+) -> int:
+    all_passed = bool(checks) and all(bool(c["passed"]) for c in checks)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "slot": args.slot,
+                    "worktree": worktree_str,
+                    "passed": all_passed,
+                    "checks": checks,
+                },
+                indent=2,
+            )
+        )
+    else:
+        for c in checks:
+            tag = "PASS" if c["passed"] else "FAIL"
+            print(f"{tag} {c['name']}: {c['detail']}")
+    return 0 if all_passed else 1
+
+
+def _cmd_verify(args: argparse.Namespace, cfg: FleetConfig) -> int:
+    checks: list[dict[str, object]] = []
+    worktree_str = str(args.worktree)
+    try:
+        expected_wt = expand_path(args.worktree).resolve()
+        worktree_str = str(expected_wt)
+        if args.slot not in cfg.slots:
+            checks.append({"name": "slot", "passed": False, "detail": f"unknown slot: {args.slot!r}"})
+            return _emit_verify_result(args, worktree_str, checks)
+
+        slot_cfg = cfg.slots[args.slot]
+
+        # 1. Target check
+        common_git: Path | None = None
+        target_ok = False
+        if not slot_cfg.worktree:
+            target_detail = f"slot {args.slot!r} has no worktree assigned"
+        else:
+            actual_wt = expand_path(slot_cfg.worktree).resolve()
+            if actual_wt != expected_wt:
+                target_detail = f"expected {expected_wt}, got {actual_wt}"
+            else:
+                try:
+                    common_git = resolve_worktree_git_dir(expected_wt)
+                    target_ok = True
+                    target_detail = str(expected_wt)
+                except ValueError as exc:
+                    target_detail = f"invalid worktree: {exc}"
+        checks.append({"name": "target", "passed": target_ok, "detail": target_detail})
+
+        # 2. Container, Security, Mounts, Credentials (fail closed)
+        cname = container_name(cfg.config_path, args.slot)
+        inspect_proc = _run(
+            [*_docker_base(cfg), "inspect", "--type", "container", cname],
+            capture=True,
+            check=False,
+        )
+        info: dict | None = None
+        if inspect_proc.returncode != 0:
+            err = (inspect_proc.stderr or inspect_proc.stdout).strip() or "docker inspect failed"
+            checks.append({"name": "container", "passed": False, "detail": err})
+            checks.append({"name": "security", "passed": False, "detail": "skipped: container inspect failed"})
+            checks.append({"name": "mounts", "passed": False, "detail": "skipped: container inspect failed"})
+            checks.append({"name": "credentials", "passed": False, "detail": "skipped: container inspect failed"})
+            return _emit_verify_result(args, worktree_str, checks)
+
+        try:
+            parsed = json.loads(inspect_proc.stdout.strip() or "[]")
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                info = parsed[0]
+            elif isinstance(parsed, dict):
+                info = parsed
+        except ValueError:
+            info = None
+
+        if info is None:
+            checks.append({"name": "container", "passed": False, "detail": "invalid docker inspect output"})
+            checks.append({"name": "security", "passed": False, "detail": "skipped: container inspect failed"})
+            checks.append({"name": "mounts", "passed": False, "detail": "skipped: container inspect failed"})
+            checks.append({"name": "credentials", "passed": False, "detail": "skipped: container inspect failed"})
+            return _emit_verify_result(args, worktree_str, checks)
+
+        running = bool((info.get("State") or {}).get("Running", False))
+        if not running:
+            checks.append({"name": "container", "passed": False, "detail": f"{cname} is not running"})
+            checks.append({"name": "security", "passed": False, "detail": "skipped: container not running"})
+            checks.append({"name": "mounts", "passed": False, "detail": "skipped: container not running"})
+            checks.append({"name": "credentials", "passed": False, "detail": "skipped: container not running"})
+            return _emit_verify_result(args, worktree_str, checks)
+
+        checks.append({"name": "container", "passed": True, "detail": f"running ({cname})"})
+
+        sec_ok, sec_detail = _verify_host_config_security(info.get("HostConfig"))
+        checks.append({"name": "security", "passed": sec_ok, "detail": sec_detail})
+
+        if common_git is None:
+            try:
+                common_git = resolve_worktree_git_dir(expected_wt)
+            except ValueError as exc:
+                checks.append({"name": "mounts", "passed": False, "detail": f"cannot build allowlist: {exc}"})
+                common_git = None
+
+        if common_git is not None:
+            expected_mounts = _expected_slot_mounts(cfg, args.slot, expected_wt, common_git)
+            mounts_raw = info.get("Mounts")
+            if not isinstance(mounts_raw, list):
+                checks.append({"name": "mounts", "passed": False, "detail": "missing Mounts in docker inspect"})
+            else:
+                m_ok, m_detail = _verify_mounts(mounts_raw, expected_mounts)
+                checks.append({"name": "mounts", "passed": m_ok, "detail": m_detail})
+
+        cred_findings = _verify_inspect_env(info.get("Config"))
+        cred_proc = _run(
+            [*_docker_base(cfg), "exec", cname, "/bin/sh", "-c", _CRED_PROBE_SCRIPT],
+            capture=True,
+            check=False,
+        )
+        if cred_proc.returncode != 0:
+            probe_out = (cred_proc.stdout or cred_proc.stderr).strip() or f"exit {cred_proc.returncode}"
+            cred_findings.append(probe_out)
+
+        if cred_findings:
+            checks.append(
+                {"name": "credentials", "passed": False, "detail": f"found: {', '.join(cred_findings)}"}
+            )
+        else:
+            checks.append(
+                {"name": "credentials", "passed": True, "detail": "no git host credentials found"}
+            )
+        return _emit_verify_result(args, worktree_str, checks)
+    except Exception as exc:
+        checks.append({"name": "error", "passed": False, "detail": str(exc)})
+        return _emit_verify_result(args, worktree_str, checks)
+
+
 def _cmd_doctor(args: argparse.Namespace, cfg: FleetConfig) -> int:
     issues = 0
     print(f"Python: {sys.version.split()[0]} (ok)")
@@ -703,6 +1312,8 @@ def _cmd_doctor(args: argparse.Namespace, cfg: FleetConfig) -> int:
 
     llmyard_home = expand_path(cfg.defaults.llmyard_home)
     print(f"llmyard home ({llmyard_home}): {'ok' if llmyard_home.is_dir() else 'missing'}")
+    llmyard_pkg = resolve_llmyard_package(cfg.defaults.llmyard_package)
+    print(f"llmyard package ({llmyard_pkg}): ok" if llmyard_pkg else "llmyard package: missing")
     print(f"llmtop in PATH: {'ok' if shutil.which('llmtop') else 'missing'}")
 
     state_dir = fleet_state_dir(cfg)
@@ -802,6 +1413,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rm.add_argument("--purge", action="store_true")
     p_rm.add_argument("--yes", action="store_true")
 
+    p_verify = sub.add_parser("verify", help="Verify slot target, mounts, and credential isolation")
+    p_verify.add_argument("slot")
+    p_verify.add_argument("--worktree", required=True, help="Expected host worktree path")
+    p_verify.add_argument("--json", action="store_true")
+
     sub.add_parser("doctor", help="Verify environment, mounts, and permissions")
 
     return parser
@@ -829,6 +1445,7 @@ def main(argv: list[str] | None = None) -> int:
         "usage": _cmd_usage,
         "sync-llmtop": _cmd_sync_llmtop,
         "rm": _cmd_rm,
+        "verify": _cmd_verify,
         "doctor": _cmd_doctor,
     }
     return handlers[args.command](args, cfg)

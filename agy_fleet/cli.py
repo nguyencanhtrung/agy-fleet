@@ -2296,6 +2296,7 @@ _FORBIDDEN_ENV_PREFIXES = ("GIT_CONFIG_",)
 
 _CRED_PROBE_SCRIPT = """
 bad=""
+cd / >/dev/null 2>&1 || cd "$HOME" >/dev/null 2>&1 || true
 for v in GH_TOKEN GITHUB_TOKEN GITLAB_TOKEN GITLAB_ACCESS_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN SSH_AUTH_SOCK GIT_ASKPASS SSH_ASKPASS GIT_SSH_COMMAND GIT_SSH; do
   eval "val=\\${$v:-}"
   if [ -n "$val" ]; then
@@ -2351,6 +2352,74 @@ if [ -d "$HOME/.ssh" ]; then
     fi
   fi
 fi
+if [ -L "$HOME/.ssh/config" ] || { [ -e "$HOME/.ssh/config" ] && { [ ! -f "$HOME/.ssh/config" ] || [ ! -r "$HOME/.ssh/config" ]; }; }; then
+  bad="$bad sshconfig:unreadable"
+elif [ -e "$HOME/.ssh/config" ]; then
+  if ! command -v tr >/dev/null 2>&1; then
+    bad="$bad sshconfig:probe_unavailable"
+  else
+    cr=$(printf '\\r')
+    sshcfg_bad=0
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        *"$cr"*)
+          sshcfg_bad=1
+          break
+          ;;
+      esac
+      while :; do
+        case "$line" in
+          ' '*|'	'*) line="${line#?}" ;;
+          *) break ;;
+        esac
+      done
+      case "$line" in
+        ""|'#'*) continue ;;
+      esac
+      kw_raw="${line%%[ 	]*}"
+      val="${line#"$kw_raw"}"
+      case "$val" in
+        ' '*|'	'*) ;;
+        *)
+          sshcfg_bad=1
+          break
+          ;;
+      esac
+      while :; do
+        case "$val" in
+          ' '*|'	'*) val="${val#?}" ;;
+          *) break ;;
+        esac
+      done
+      [ -n "$val" ] || {
+        sshcfg_bad=1
+        break
+      }
+      kw=$(printf '%s' "$kw_raw" | tr 'A-Z' 'a-z')
+      case "$kw" in
+        host|hostname|user|port|stricthostkeychecking|userknownhostsfile) ;;
+        *)
+          sshcfg_bad=1
+          break
+          ;;
+      esac
+      case "$val" in
+        *'  '*|*' ')
+          sshcfg_bad=1
+          break
+          ;;
+      esac
+      leftover=$(printf '%s' "$val" | tr -d 'A-Za-z0-9._@%:/,*?~+ -')
+      if [ -n "$leftover" ]; then
+        sshcfg_bad=1
+        break
+      fi
+    done < "$HOME/.ssh/config" || sshcfg_bad=1
+    if [ "$sshcfg_bad" -ne 0 ]; then
+      bad="$bad sshconfig:unsupported"
+    fi
+  fi
+fi
 has_url_userinfo() {
   case "$1" in
     *://*)
@@ -2364,10 +2433,16 @@ has_url_userinfo() {
   return 1
 }
 if command -v git >/dev/null 2>&1; then
+  add_http_bad() {
+    case " $bad " in
+      *" $1 "*) ;;
+      *) bad="$bad $1" ;;
+    esac
+  }
   us=$(printf '\\037')
   git_out=$(
     {
-      git config --global --includes --null --get-regexp '^(credential|http|url|includeif|core)\\.' 2>/dev/null
+      git config --global --includes --null --get-regexp '^(credential|https?|url|includeif|core)\\.' 2>/dev/null
       printf '__RC__:%d\\n' "$?"
     } | tr '\\n\\0' '\\037\\n'
   )
@@ -2390,8 +2465,20 @@ if command -v git >/dev/null 2>&1; then
       credential.*)
         bad="$bad gitconfig:credential.*"
         ;;
-      http.extraheader|http.*.extraheader)
-        bad="$bad gitconfig:http.*.extraheader"
+      http.*)
+        http_name="${key##*.}"
+        case "$http_name" in
+          ""|*[!a-z0-9-]*)
+            add_http_bad "gitconfig:http.*.invalid"
+            ;;
+          sslverify|postbuffer|lowspeedlimit|lowspeedtime|version|maxrequests|minsessions) ;;
+          *)
+            add_http_bad "gitconfig:http.*.$http_name"
+            ;;
+        esac
+        ;;
+      https.proxy|https.*.proxy)
+        bad="$bad gitconfig:https.proxy"
         ;;
       url.*.insteadof)
         if has_url_userinfo "$key" || has_url_userinfo "$val"; then
@@ -2412,12 +2499,15 @@ if command -v git >/dev/null 2>&1; then
       core.askpass)
         bad="$bad gitconfig:core.askpass"
         ;;
+      core.gitproxy)
+        bad="$bad gitconfig:core.gitproxy"
+        ;;
     esac
   done <<EOF
 $git_out
 EOF
   if [ "$git_rc" -eq 1 ]; then
-    git_err=$(git config --global --includes --null --get-regexp '^(credential|http|url|includeif|core)\\.' 2>&1 >/dev/null)
+    git_err=$(git config --global --includes --null --get-regexp '^(credential|https?|url|includeif|core)\\.' 2>&1 >/dev/null)
     err_rc=$?
     if [ -n "$git_err" ] || [ "$err_rc" -ne 1 ]; then
       bad="$bad gitconfig:error"
@@ -2425,6 +2515,22 @@ EOF
   elif [ "$git_rc" -ne 0 ]; then
     bad="$bad gitconfig:error(exit:$git_rc)"
   fi
+  http_keys=$(git config --global --includes --null --name-only --get-regexp '^http\\.' 2>/dev/null | tr '\\0' '\\n')
+  while IFS= read -r hkey; do
+    [ -n "$hkey" ] || continue
+    http_name="${hkey##*.}"
+    case "$http_name" in
+      ""|*[!a-z0-9-]*)
+        add_http_bad "gitconfig:http.*.invalid"
+        ;;
+      sslverify|postbuffer|lowspeedlimit|lowspeedtime|version|maxrequests|minsessions) ;;
+      *)
+        add_http_bad "gitconfig:http.*.$http_name"
+        ;;
+    esac
+  done <<EOF
+$http_keys
+EOF
 fi
 if [ -n "$bad" ]; then
   echo "$bad"

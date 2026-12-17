@@ -175,6 +175,42 @@ class TestConfigAndWorktree(unittest.TestCase):
             self.assertIsNone(cfg3.slots["a1"].worktree)
 
 
+class TestNetworkSubnet(unittest.TestCase):
+    def _cfg(self, root: Path, extra: str) -> Path:
+        cfg_path = root / "fleet.toml"
+        cfg_path.write_text(
+            f'[defaults]\nstate_dir = "{root / "st"}"\nllmyard_home = "{root / "none"}"\n{extra}\n[slots.a1]\n',
+            encoding="utf-8",
+        )
+        return cfg_path
+
+    def test_subnet_pins_default_network_and_unset_omits_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch("agy_fleet.config.shutil.which", return_value=None):
+                pinned = generate_compose(load_config(self._cfg(root, 'network_subnet = "10.200.1.0/24"')))
+                plain = generate_compose(load_config(self._cfg(root, "")))
+            self.assertIn('networks:\n  default:\n    ipam:\n      config:\n        - subnet: "10.200.1.0/24"\n', pinned)
+            self.assertNotIn("networks:", plain)
+            with patch("agy_fleet.config.shutil.which", return_value=None):
+                mask = generate_compose(load_config(self._cfg(root, 'network_subnet = "10.200.1.0/255.255.255.0"')))
+            self.assertIn('- subnet: "10.200.1.0/24"', mask)
+            if shutil.which("docker"):
+                proc = subprocess.run(
+                    ["docker", "compose", "-p", "t16", "-f", "-", "config", "--format", "json"],
+                    input=pinned, text=True, capture_output=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                net = json.loads(proc.stdout)["networks"]["default"]
+                self.assertEqual(net["ipam"]["config"][0]["subnet"], "10.200.1.0/24")
+
+    def test_invalid_subnet_rejected_at_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in ("10.200.1.5/24", "not-a-net", "10.200.1.1", "10.200.1.0/30", "fd00::/64", "", "0.0.0.0/0", "8.8.8.0/24", "127.0.0.0/8", "169.254.0.0/16"):
+                with self.assertRaisesRegex(ValueError, "network_subnet"):
+                    load_config(self._cfg(Path(tmp), f'network_subnet = "{bad}"'))
+
+
 class TestComposeGeneration(unittest.TestCase):
     @unittest.skipUnless(shutil.which("docker"), "docker CLI required")
     def test_generate_compose_normalized_per_service_and_fleet_isolation(self) -> None:

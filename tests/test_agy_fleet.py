@@ -1251,5 +1251,960 @@ class TestSlotReadiness(unittest.TestCase):
             self.assertIn("credentials", failed_names(data))
 
 
+class TestHeadlessRuns(unittest.TestCase):
+    def _setup_verified_slot(self, root: Path):
+        repo = root / "repo"
+        wt = root / "wt-a1"
+        _init_git_repo(repo)
+        subprocess.run(
+            ["git", "worktree", "add", "-q", "-b", "feat/h1", str(wt)],
+            cwd=repo,
+            check=True,
+        )
+        llmyard_home = root / "llmyard-home"
+        (llmyard_home / "state").mkdir(parents=True)
+        agy_bin = root / "agy"
+        agy_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+        cfg_path = root / "fleet.toml"
+        cfg_path.write_text(
+            f'[defaults]\nstate_dir = "{root / "state"}"\n'
+            f'agy_binary = "{agy_bin}"\n'
+            f'llmyard_home = "{llmyard_home}"\n\n'
+            f'[slots.a1]\nworktree = "{wt.resolve()}"\n',
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_path)
+        return cfg, wt
+
+    def _synthetic_stream_lines(self, conv_id: str = "11111111-2222-3333-4444-555555555555") -> list[str]:
+        return [
+            json.dumps(
+                {
+                    "event": "init",
+                    "conversation_id": conv_id,
+                    "init": {
+                        "cwd": "/work/wt-a1",
+                        "tools": ["run_command", "view_file"],
+                        "permission_mode": "auto",
+                    },
+                }
+            )
+            + "\n",
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": conv_id,
+                        "step_index": 0,
+                        "state": "DONE",
+                        "step_type": "user_input",
+                    },
+                }
+            )
+            + "\n",
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": conv_id,
+                        "status": "SUCCESS",
+                        "response": "ok\n",
+                        "duration_seconds": 1.25,
+                        "num_turns": 1,
+                        "usage": {"input_tokens": 100, "output_tokens": 5, "total_tokens": 105},
+                    },
+                }
+            )
+            + "\n",
+        ]
+
+    def test_headless_run_argv_outbox_conversation_and_continue_last(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, _ = self._setup_verified_slot(root)
+            brief_file = root / "brief.md"
+            brief_text = "Fix $(whoami) and `uname -a` with 'quotes' and \"double\"\nline2\n"
+            brief_file.write_text(brief_text, encoding="utf-8")
+
+            conv_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            stream_lines = self._synthetic_stream_lines(conv_id)
+            popen_calls: list[list[str]] = []
+
+            class FakePopen:
+                def __init__(self, cmd, **kwargs):
+                    popen_calls.append(list(cmd))
+                    self.stdout = iter(stream_lines)
+                    self.returncode = 0
+
+                def wait(self):
+                    return self.returncode
+
+            args1 = cli.parse_cli_args(
+                [
+                    "run",
+                    "a1",
+                    "--headless",
+                    "--brief",
+                    str(brief_file),
+                    "--round",
+                    "round-1",
+                    "--",
+                    "--model",
+                    "gemini-4-hydrogen-medium",
+                    "--dangerously-skip-permissions",
+                ]
+            )
+            buf = io.StringIO()
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True) as mock_verify,
+                patch.object(cli.subprocess, "Popen", side_effect=FakePopen),
+                redirect_stdout(buf),
+            ):
+                rc1 = cli._cmd_run(args1, cfg)
+
+            self.assertEqual(rc1, 0)
+            mock_verify.assert_called_once_with(cfg, "a1")
+            self.assertEqual(len(popen_calls), 1)
+            cmd1 = popen_calls[0]
+            self.assertIn("exec", cmd1)
+            self.assertIn("-T", cmd1)
+            self.assertNotIn("sh", cmd1)
+            self.assertNotIn("-c", cmd1)
+            agy_idx = cmd1.index("agy")
+            self.assertEqual(
+                cmd1[agy_idx:],
+                [
+                    "agy",
+                    "-p",
+                    brief_text,
+                    "--output-format",
+                    "stream-json",
+                    "--model",
+                    "gemini-4-hydrogen-medium",
+                    "--dangerously-skip-permissions",
+                ],
+            )
+
+            slot_dir = fleet_state_dir(cfg) / "slots" / "a1"
+            self.assertEqual(
+                (slot_dir / "inbox" / "round-1-brief.md").read_text(encoding="utf-8"),
+                brief_text,
+            )
+            outbox_r1 = slot_dir / "outbox" / "round-1"
+            self.assertEqual(
+                (outbox_r1 / "stream.jsonl").read_text(encoding="utf-8"),
+                "".join(stream_lines),
+            )
+            result1 = json.loads((outbox_r1 / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(result1["slot"], "a1")
+            self.assertEqual(result1["round"], "round-1")
+            self.assertEqual(result1["conversation_id"], conv_id)
+            self.assertEqual(result1["exit_code"], 0)
+            self.assertEqual(result1["status"], "SUCCESS")
+            self.assertEqual(result1["response"], "ok\n")
+            self.assertTrue(result1["started_at"])
+            self.assertTrue(result1["finished_at"])
+            self.assertEqual(
+                (slot_dir / "outbox" / "conversation").read_text(encoding="utf-8").strip(),
+                conv_id,
+            )
+
+            # Round 2: --continue-last reads outbox/conversation and passes --conversation
+            brief2 = root / "brief2.md"
+            brief2.write_text("Follow-up round\n", encoding="utf-8")
+            args2 = cli.parse_cli_args(
+                [
+                    "run",
+                    "a1",
+                    "--headless",
+                    "--brief",
+                    str(brief2),
+                    "--continue-last",
+                    "--round",
+                    "round-2",
+                ]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen", side_effect=FakePopen),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc2 = cli._cmd_run(args2, cfg)
+            self.assertEqual(rc2, 0)
+            cmd2 = popen_calls[1]
+            self.assertIn(f"--conversation={conv_id}", cmd2)
+
+    def test_headless_exit_code_passthrough(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, _ = self._setup_verified_slot(root)
+            brief_file = root / "brief.md"
+            brief_file.write_text("Run task\n", encoding="utf-8")
+            stream_lines = self._synthetic_stream_lines()
+
+            class FailingPopen:
+                def __init__(self, cmd, **kwargs):
+                    self.stdout = iter(stream_lines)
+                    self.returncode = 42
+
+                def wait(self):
+                    return self.returncode
+
+            args = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--round", "r-fail"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen", side_effect=FailingPopen),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args, cfg)
+
+            self.assertEqual(rc, 42)
+            res = json.loads(
+                (fleet_state_dir(cfg) / "slots" / "a1" / "outbox" / "r-fail" / "result.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(res["exit_code"], 42)
+
+    def test_verify_gate_and_skip_verify_rules(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, _ = self._setup_verified_slot(root)
+            brief_file = root / "brief.md"
+            brief_file.write_text("Task\n", encoding="utf-8")
+
+            # 1. --skip-verify + --headless is rejected
+            args_bad = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--skip-verify", "--brief", str(brief_file)]
+            )
+            err = io.StringIO()
+            with (
+                patch.object(cli, "_cmd_verify") as mock_verify,
+                patch.object(cli.subprocess, "Popen") as mock_popen,
+                redirect_stderr(err),
+            ):
+                rc = cli._cmd_run(args_bad, cfg)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("--skip-verify", err.getvalue())
+            mock_verify.assert_not_called()
+            mock_popen.assert_not_called()
+
+            # 2. Verify gate failure refuses headless run without launching Popen
+            args_hl = cli.parse_cli_args(["run", "a1", "--headless", "--brief", str(brief_file)])
+            err = io.StringIO()
+            with (
+                patch.object(cli, "_cmd_verify", return_value=1) as mock_verify,
+                patch.object(cli.subprocess, "Popen") as mock_popen,
+                redirect_stderr(err),
+            ):
+                rc = cli._cmd_run(args_hl, cfg)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("verification failed", err.getvalue())
+            mock_verify.assert_called_once()
+            verify_ns = mock_verify.call_args[0][0]
+            self.assertEqual(verify_ns.slot, "a1")
+            self.assertEqual(Path(verify_ns.worktree).resolve(), Path(cfg.slots["a1"].worktree).resolve())
+            self.assertFalse(verify_ns.json)
+            mock_popen.assert_not_called()
+
+            # 3. Interactive run refuses when verify fails, unless --skip-verify is passed
+            args_int = cli.parse_cli_args(["run", "a1", "--", "--model", "m1"])
+            with (
+                patch.object(cli, "_cmd_verify", return_value=1),
+                patch.object(cli.subprocess, "run") as mock_sub_run,
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_int, cfg)
+            self.assertNotEqual(rc, 0)
+            mock_sub_run.assert_not_called()
+
+            args_int_skip = cli.parse_cli_args(["run", "a1", "--skip-verify", "--", "--model", "m1"])
+            with (
+                patch.object(cli, "_cmd_verify") as mock_verify,
+                patch.object(
+                    cli.subprocess, "run", return_value=subprocess.CompletedProcess(["docker"], 0)
+                ) as mock_sub_run,
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_int_skip, cfg)
+            self.assertEqual(rc, 0)
+            mock_verify.assert_not_called()
+            mock_sub_run.assert_called_once()
+
+    def test_headless_refuses_symlinked_outbox_paths_and_missing_continue_last(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, _ = self._setup_verified_slot(root)
+            brief_file = root / "brief.md"
+            brief_file.write_text("Task\n", encoding="utf-8")
+            cli._ensure_slot_dirs(cfg, ["a1"])
+            outbox = fleet_state_dir(cfg) / "slots" / "a1" / "outbox"
+            evil_dir = root / "evil"
+            evil_dir.mkdir()
+            evil_file = root / "evil.txt"
+            evil_file.write_text("x", encoding="utf-8")
+
+            # 1. --continue-last without outbox/conversation
+            args_cl = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--continue-last"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen") as mock_popen,
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_cl, cfg)
+            self.assertNotEqual(rc, 0)
+            mock_popen.assert_not_called()
+
+            # 2. Symlinked outbox/conversation refused for --continue-last
+            (outbox / "conversation").symlink_to(evil_file)
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen") as mock_popen,
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_cl, cfg)
+            self.assertNotEqual(rc, 0)
+            mock_popen.assert_not_called()
+            (outbox / "conversation").unlink()
+
+            # 3. Symlinked round dir refused
+            (outbox / "sym-round").symlink_to(evil_dir)
+            args_sym_dir = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--round", "sym-round"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen") as mock_popen,
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_sym_dir, cfg)
+            self.assertNotEqual(rc, 0)
+            mock_popen.assert_not_called()
+
+            # 4. Symlinked stream.jsonl inside round dir refused
+            rdir = outbox / "file-round"
+            rdir.mkdir()
+            (rdir / "stream.jsonl").symlink_to(evil_file)
+            args_sym_file = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--round", "file-round"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen") as mock_popen,
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_sym_file, cfg)
+            self.assertNotEqual(rc, 0)
+            mock_popen.assert_not_called()
+
+            # 5. Path-traversal round name refused
+            args_bad_round = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--round", "../escape"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen") as mock_popen,
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_bad_round, cfg)
+            self.assertNotEqual(rc, 0)
+            mock_popen.assert_not_called()
+
+            # 6. Symlinked result.json refused after stream and evil.txt untouched
+            rdir2 = outbox / "res-sym-round"
+            rdir2.mkdir()
+            (rdir2 / "result.json").symlink_to(evil_file)
+            stream_lines = self._synthetic_stream_lines()
+
+            class OkPopen:
+                def __init__(self, cmd, **kwargs):
+                    self.stdout = iter(stream_lines)
+                    self.returncode = 0
+
+                def wait(self):
+                    return 0
+
+            args_res_sym = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--round", "res-sym-round", "--overwrite"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen", side_effect=OkPopen),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_res_sym, cfg)
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(evil_file.read_text(encoding="utf-8"), "x")
+
+    def test_run_argv_parsing_via_main_and_parse_cli_args(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, _ = self._setup_verified_slot(root)
+            cfg_path = cfg.config_path
+            brief_file = root / "brief.md"
+            brief_file.write_text("Hello\n", encoding="utf-8")
+
+            # 1. Interactive `run a1 -- --model m --dangerously-skip-permissions` via main()
+            sub_calls: list[list[str]] = []
+
+            def fake_sub_run(cmd, check=False):
+                sub_calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "run", side_effect=fake_sub_run),
+            ):
+                rc = cli.main(
+                    [
+                        "--config",
+                        str(cfg_path),
+                        "run",
+                        "a1",
+                        "--",
+                        "--model",
+                        "m",
+                        "--dangerously-skip-permissions",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            agy_idx = sub_calls[0].index("agy")
+            self.assertEqual(
+                sub_calls[0][agy_idx:],
+                ["agy", "--model", "m", "--dangerously-skip-permissions"],
+            )
+
+            # 2. Legacy `run a1 --model m` (no `--`) via main()
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "run", side_effect=fake_sub_run),
+            ):
+                rc = cli.main(["--config", str(cfg_path), "run", "a1", "--model", "m"])
+            self.assertEqual(rc, 0)
+            agy_idx2 = sub_calls[1].index("agy")
+            self.assertEqual(sub_calls[1][agy_idx2:], ["agy", "--model", "m"])
+
+            # 3. Headless with options before `--` via main()
+            stream_lines = self._synthetic_stream_lines()
+            popen_calls: list[list[str]] = []
+
+            class FakePopen:
+                def __init__(self, cmd, **kwargs):
+                    popen_calls.append(list(cmd))
+                    self.stdout = iter(stream_lines)
+                    self.returncode = 0
+
+                def wait(self):
+                    return 0
+
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen", side_effect=FakePopen),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = cli.main(
+                    [
+                        "--config",
+                        str(cfg_path),
+                        "run",
+                        "a1",
+                        "--headless",
+                        "--brief",
+                        str(brief_file),
+                        "--round",
+                        "r-main",
+                        "--",
+                        "--model",
+                        "m",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            p_agy_idx = popen_calls[0].index("agy")
+            self.assertEqual(
+                popen_calls[0][p_agy_idx:],
+                ["agy", "-p", "Hello\n", "--output-format", "stream-json", "--model", "m"],
+            )
+
+            # 4. Run-option-looking flags after `--` (e.g. `-- --round x --headless`) go to agy verbatim
+            args_shadow = cli.parse_cli_args(
+                ["run", "a1", "--", "--round", "x", "--headless", "--brief", "y"]
+            )
+            self.assertFalse(args_shadow.headless)
+            self.assertIsNone(args_shadow.round)
+            self.assertIsNone(args_shadow.brief)
+            self.assertEqual(
+                args_shadow.agy_args,
+                ["--round", "x", "--headless", "--brief", "y"],
+            )
+
+    def test_m1_round_dir_swap_race_writes_nothing_to_symlink_target(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, _ = self._setup_verified_slot(root)
+            brief_file = root / "brief.md"
+            brief_file.write_text("Task\n", encoding="utf-8")
+            cli._ensure_slot_dirs(cfg, ["a1"])
+            outbox = fleet_state_dir(cfg) / "slots" / "a1" / "outbox"
+            other_dir = root / "other-slot-outbox"
+            other_dir.mkdir()
+            stream_lines = self._synthetic_stream_lines()
+
+            class RacingPopen:
+                def __init__(self, cmd, **kwargs):
+                    self.stdout = iter(stream_lines)
+                    self.returncode = 0
+
+                def wait(self):
+                    # Simulate coder swapping round dir to a symlink before result.json is written
+                    rdir = outbox / "race-round"
+                    moved = outbox / "race-round-moved"
+                    rdir.rename(moved)
+                    rdir.symlink_to(other_dir)
+                    return 0
+
+            args = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--round", "race-round"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen", side_effect=RacingPopen),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args, cfg)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(list(other_dir.iterdir()), [])
+            self.assertTrue((outbox / "race-round-moved" / "result.json").is_file())
+
+    def test_m2_conversation_id_validation_and_dash_prefix_rejected(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, _ = self._setup_verified_slot(root)
+            brief_file = root / "brief.md"
+            brief_file.write_text("Task\n", encoding="utf-8")
+            cli._ensure_slot_dirs(cfg, ["a1"])
+            outbox = fleet_state_dir(cfg) / "slots" / "a1" / "outbox"
+
+            # 1. Dash-prefixed --conversation on CLI
+            args_cli = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--conversation=--evil-flag"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen") as mock_popen,
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_cli, cfg)
+            self.assertNotEqual(rc, 0)
+            mock_popen.assert_not_called()
+
+            # 2. Dash-prefixed id in outbox/conversation via --continue-last
+            (outbox / "conversation").write_text("--dangerously-skip-permissions\n", encoding="utf-8")
+            args_cl = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--continue-last"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen") as mock_popen,
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_cl, cfg)
+            self.assertNotEqual(rc, 0)
+            mock_popen.assert_not_called()
+            (outbox / "conversation").unlink()
+
+            # 3. Dash-prefixed id in stream.jsonl fails closed before writing outbox/conversation
+            bad_stream = self._synthetic_stream_lines("--evil-stream-id")
+
+            class BadStreamPopen:
+                def __init__(self, cmd, **kwargs):
+                    self.stdout = iter(bad_stream)
+                    self.returncode = 0
+
+                def kill(self):
+                    pass
+
+                def wait(self):
+                    return 0
+
+            args_stream = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--round", "bad-cid-round"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen", side_effect=BadStreamPopen),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_stream, cfg)
+            self.assertNotEqual(rc, 0)
+            self.assertFalse((outbox / "conversation").exists())
+
+    def test_m1_m2_m3_fifo_round_names_and_existing_round_dir(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, _ = self._setup_verified_slot(root)
+            brief_file = root / "brief.md"
+            brief_file.write_text("Task\n", encoding="utf-8")
+            cli._ensure_slot_dirs(cfg, ["a1"])
+            outbox = fleet_state_dir(cfg) / "slots" / "a1" / "outbox"
+
+            # m1: FIFO at outbox/conversation must not block and must fail
+            os.mkfifo(outbox / "conversation")
+            args_fifo_conv = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--continue-last"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen") as mock_popen,
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_fifo_conv, cfg)
+            self.assertNotEqual(rc, 0)
+            mock_popen.assert_not_called()
+            (outbox / "conversation").unlink()
+
+            # m1: FIFO at stream.jsonl with --overwrite must not block and must fail
+            fifo_rdir = outbox / "fifo-round"
+            fifo_rdir.mkdir()
+            os.mkfifo(fifo_rdir / "stream.jsonl")
+            args_fifo_stream = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--round", "fifo-round", "--overwrite"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen") as mock_popen,
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_fifo_stream, cfg)
+            self.assertNotEqual(rc, 0)
+            mock_popen.assert_not_called()
+
+            # m2: trailing newline and reserved name "conversation" rejected
+            for bad_name in ("r\n", "conversation"):
+                args_bad_name = cli.parse_cli_args(
+                    ["run", "a1", "--headless", "--brief", str(brief_file), "--round", bad_name]
+                )
+                with (
+                    patch.object(cli, "_verify_slot_before_run", return_value=True),
+                    patch.object(cli.subprocess, "Popen") as mock_popen,
+                    redirect_stderr(io.StringIO()),
+                ):
+                    rc = cli._cmd_run(args_bad_name, cfg)
+                self.assertNotEqual(rc, 0)
+                mock_popen.assert_not_called()
+
+            # m3: existing round dir refused without --overwrite
+            existing_rdir = outbox / "existing-round"
+            existing_rdir.mkdir()
+            args_exist = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--round", "existing-round"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen") as mock_popen,
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_exist, cfg)
+            self.assertNotEqual(rc, 0)
+            mock_popen.assert_not_called()
+
+    def test_m4_timeout_exception_keyboard_interrupt_and_signal_exit(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, _ = self._setup_verified_slot(root)
+            brief_file = root / "brief.md"
+            brief_file.write_text("Task\n", encoding="utf-8")
+            cli._ensure_slot_dirs(cfg, ["a1"])
+            outbox = fleet_state_dir(cfg) / "slots" / "a1" / "outbox"
+
+            # 1. Negative return code (-15 = SIGTERM) -> 128 + 15 = 143
+            stream_lines = self._synthetic_stream_lines()
+
+            class SignalPopen:
+                def __init__(self, cmd, **kwargs):
+                    self.stdout = iter(stream_lines)
+                    self.returncode = -15
+
+                def wait(self):
+                    return -15
+
+            args_sig = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--round", "sig-round"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen", side_effect=SignalPopen),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_sig, cfg)
+            self.assertEqual(rc, 143)
+
+            # 2. Exception during stream -> kills + waits child, writes result.json with status ERROR
+            killed = []
+            waited = []
+
+            class ErrorStream:
+                def __iter__(self):
+                    raise OSError("disk full")
+
+            class ErrorPopen:
+                def __init__(self, cmd, **kwargs):
+                    self.stdout = ErrorStream()
+                    self.returncode = None
+
+                def kill(self):
+                    killed.append(True)
+
+                def wait(self):
+                    waited.append(True)
+                    return -9
+
+            args_err = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--round", "err-round"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen", side_effect=ErrorPopen),
+                redirect_stderr(io.StringIO()),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_err, cfg)
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(len(killed), 1)
+            self.assertEqual(len(waited), 1)
+            err_res = json.loads((outbox / "err-round" / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(err_res["status"], "ERROR")
+
+            # 3. KeyboardInterrupt -> kills + waits child, writes result.json with status INTERRUPTED
+            killed.clear()
+            waited.clear()
+
+            class InterruptStream:
+                def __iter__(self):
+                    raise KeyboardInterrupt()
+
+            class InterruptPopen:
+                def __init__(self, cmd, **kwargs):
+                    self.stdout = InterruptStream()
+                    self.returncode = None
+
+                def kill(self):
+                    killed.append(True)
+
+                def wait(self):
+                    waited.append(True)
+                    return -2
+
+            args_int = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--round", "int-round"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli, "_run", return_value=subprocess.CompletedProcess(["docker"], 1, "", "")),
+                patch.object(cli.subprocess, "Popen", side_effect=InterruptPopen),
+                redirect_stderr(io.StringIO()),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_int, cfg)
+            self.assertEqual(rc, 130)
+            self.assertEqual(len(killed), 1)
+            self.assertEqual(len(waited), 1)
+            int_res = json.loads((outbox / "int-round" / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(int_res["status"], "INTERRUPTED")
+
+            # 4. --timeout kills hanging child and writes result.json
+            import time as _time
+
+            killed.clear()
+            waited.clear()
+
+            class SlowPopen:
+                def __init__(self, cmd, **kwargs):
+                    self._killed = False
+                    self.returncode = -9
+
+                @property
+                def stdout(self):
+                    while not self._killed:
+                        _time.sleep(0.01)
+                    return iter([])
+
+                def kill(self):
+                    self._killed = True
+                    killed.append(True)
+
+                def wait(self):
+                    waited.append(True)
+                    return -9
+
+            args_to = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--round", "to-round", "--timeout", "0.05"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli, "_run", return_value=subprocess.CompletedProcess(["docker"], 1, "", "")),
+                patch.object(cli.subprocess, "Popen", side_effect=SlowPopen),
+                redirect_stderr(io.StringIO()),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_to, cfg)
+            self.assertEqual(rc, 137)
+            self.assertEqual(len(killed), 1)
+            to_res = json.loads((outbox / "to-round" / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(to_res["status"], "TIMEOUT")
+
+    def test_n1_timeout_and_interrupt_stop_container_agy_and_n2_brief_staging_order(self) -> None:
+        import io
+        import time as _time
+        from contextlib import redirect_stderr, redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, _ = self._setup_verified_slot(root)
+            brief_file = root / "brief.md"
+            brief_file.write_text("New brief\n", encoding="utf-8")
+            cli._ensure_slot_dirs(cfg, ["a1"])
+            slot_dir = fleet_state_dir(cfg) / "slots" / "a1"
+            inbox = slot_dir / "inbox"
+            outbox = slot_dir / "outbox"
+
+            # n2: existing round dir refused -> earlier staged brief in inbox is untouched
+            (outbox / "dup-round").mkdir()
+            staged = inbox / "dup-round-brief.md"
+            staged.write_text("Earlier brief\n", encoding="utf-8")
+            args_dup = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--round", "dup-round"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli.subprocess, "Popen") as mock_popen,
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_dup, cfg)
+            self.assertNotEqual(rc, 0)
+            mock_popen.assert_not_called()
+            self.assertEqual(staged.read_text(encoding="utf-8"), "Earlier brief\n")
+
+            # n1: timeout stops container agy with pkill -TERM then pkill -KILL in order, closes stdout
+            run_cmds: list[list[str]] = []
+            closed = []
+
+            def fake_run(cmd, *, capture=False, check=True):
+                run_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            class HangingStdout:
+                def __init__(self):
+                    self._closed = False
+
+                def __iter__(self):
+                    while not self._closed:
+                        _time.sleep(0.01)
+                    return iter([])
+
+                def close(self):
+                    self._closed = True
+                    closed.append(True)
+
+            class HangingPopen:
+                def __init__(self, cmd, **kwargs):
+                    self.stdout = HangingStdout()
+                    self.returncode = -9
+
+                def kill(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return -9
+
+            args_to = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--round", "n1-to", "--timeout", "0.05"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli, "_run", side_effect=fake_run),
+                patch.object(cli.subprocess, "Popen", side_effect=HangingPopen),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_to, cfg)
+            self.assertEqual(rc, 137)
+            self.assertTrue(closed)
+            self.assertEqual(len(run_cmds), 2)
+            self.assertEqual(run_cmds[0][-5:], ["agy-slot-a1", "pkill", "-TERM", "-x", "agy"])
+            self.assertEqual(run_cmds[1][-5:], ["agy-slot-a1", "pkill", "-KILL", "-x", "agy"])
+            n1_res = json.loads((outbox / "n1-to" / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(n1_res["status"], "TIMEOUT")
+
+            # n1: KeyboardInterrupt also stops container agy with pkill -TERM then pkill -KILL
+            run_cmds.clear()
+
+            class InterruptStdout:
+                def __iter__(self):
+                    raise KeyboardInterrupt()
+
+                def close(self):
+                    pass
+
+            class InterruptPopen:
+                def __init__(self, cmd, **kwargs):
+                    self.stdout = InterruptStdout()
+                    self.returncode = -2
+
+                def kill(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return -2
+
+            args_int = cli.parse_cli_args(
+                ["run", "a1", "--headless", "--brief", str(brief_file), "--round", "n1-int"]
+            )
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli, "_run", side_effect=fake_run),
+                patch.object(cli.subprocess, "Popen", side_effect=InterruptPopen),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = cli._cmd_run(args_int, cfg)
+            self.assertEqual(rc, 130)
+            self.assertEqual(len(run_cmds), 2)
+            self.assertEqual(run_cmds[0][-5:], ["agy-slot-a1", "pkill", "-TERM", "-x", "agy"])
+            self.assertEqual(run_cmds[1][-5:], ["agy-slot-a1", "pkill", "-KILL", "-x", "agy"])
+            int_res = json.loads((outbox / "n1-int" / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(int_res["status"], "INTERRUPTED")
+
+
 if __name__ == "__main__":
     unittest.main()

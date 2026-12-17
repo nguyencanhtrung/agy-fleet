@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 from . import __version__
@@ -698,13 +702,492 @@ def _cmd_unassign(args: argparse.Namespace, cfg: FleetConfig) -> int:
     return 0
 
 
+def _validate_round_name(name: str) -> str:
+    if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", name):
+        raise ValueError(
+            f"Invalid round name {name!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$"
+        )
+    if name == "conversation":
+        raise ValueError("Round name 'conversation' is reserved.")
+    return name
+
+
+def _validate_conversation_id(cid: str) -> str:
+    if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9-]{0,127}$", cid):
+        raise ValueError(
+            f"Invalid conversation id {cid!r}: must match ^[A-Za-z0-9][A-Za-z0-9-]{{0,127}}$"
+        )
+    return cid
+
+
+def _assert_no_symlink_components(base: Path, target: Path) -> None:
+    """Raise ValueError if base or any path component down to target is a symlink."""
+    if base.is_symlink():
+        raise ValueError(f"Symlinked base directory is not allowed: {base}")
+    try:
+        rel = target.relative_to(base)
+    except ValueError as exc:
+        raise ValueError(f"Path {target} escapes base {base}") from exc
+
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Symlinked path is not allowed: {cur}")
+
+
+def _safe_lstat_check(path: Path, *, expect_dir: bool | None = None) -> None:
+    """Refuse symlinks or unexpected file types at path if it already exists."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing symlinked path: {path}")
+    if expect_dir is True and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"Expected directory at {path}")
+    if expect_dir is False and not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Expected regular file at {path}")
+
+
+def _safe_mkdir_nofollow(base: Path, target_dir: Path, *, overwrite: bool = False) -> int:
+    """Create target_dir if absent (or reuse if overwrite=True) and return an O_DIRECTORY|O_NOFOLLOW fd."""
+    _assert_no_symlink_components(base, target_dir.parent)
+    _safe_lstat_check(target_dir, expect_dir=True)
+    try:
+        os.mkdir(target_dir, 0o700)
+    except FileExistsError:
+        if not overwrite:
+            raise ValueError(
+                f"Round directory already exists: {target_dir} (pass --overwrite to reuse)"
+            )
+        _safe_lstat_check(target_dir, expect_dir=True)
+    return os.open(target_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def _write_file_at_dir_fd(dir_fd: int, filename: str, text: str) -> None:
+    """Atomically write filename inside dir_fd using O_EXCL|O_NOFOLLOW temp file + renameat."""
+    try:
+        st = os.lstat(filename, dir_fd=dir_fd)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing symlinked file: {filename}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Expected regular file: {filename}")
+
+    tmp_name = f".{filename}-{secrets.token_hex(8)}.tmp"
+    fd = os.open(
+        tmp_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=dir_fd,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except Exception:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _safe_atomic_write_text(base: Path, target_path: Path, text: str) -> None:
+    """Atomically write text to target_path after verifying no symlink components."""
+    _assert_no_symlink_components(base, target_path)
+    _safe_lstat_check(target_path, expect_dir=False)
+    parent_fd = os.open(target_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _write_file_at_dir_fd(parent_fd, target_path.name, text)
+    finally:
+        os.close(parent_fd)
+
+
+def _safe_read_text_nofollow(base: Path, target_path: Path, *, max_bytes: int = 4096) -> str:
+    """Read a regular file without following symlinks or blocking on FIFOs."""
+    _assert_no_symlink_components(base, target_path)
+    fd = os.open(target_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Expected regular file at {target_path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            return f.read(max_bytes)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _stop_container_agy(
+    cfg: FleetConfig,
+    svc: str,
+    proc: subprocess.Popen[str] | None = None,
+) -> None:
+    """Stop agy inside the target slot container and end the host exec client."""
+    base = _compose_base(cfg)
+    try:
+        term_proc = _run(
+            [*base, "exec", "-T", svc, "pkill", "-TERM", "-x", "agy"],
+            capture=True,
+            check=False,
+        )
+        if term_proc.returncode == 0:
+            time.sleep(0.2)
+            _run(
+                [*base, "exec", "-T", svc, "pkill", "-KILL", "-x", "agy"],
+                capture=True,
+                check=False,
+            )
+    except OSError:
+        pass
+
+    if proc is not None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        close_fn = getattr(proc.stdout, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2)
+        except (OSError, TypeError, subprocess.TimeoutExpired):
+            try:
+                proc.wait()
+            except OSError:
+                pass
+
+
+def _extract_conversation_id(event_obj: dict[str, object]) -> str | None:
+    """Extract conversation_id from a stream-json event object."""
+    cid = event_obj.get("conversation_id")
+    if isinstance(cid, str) and cid.strip():
+        return cid.strip()
+    event_name = event_obj.get("event")
+    if isinstance(event_name, str):
+        nested = event_obj.get(event_name)
+        if isinstance(nested, dict):
+            nested_cid = nested.get("conversation_id")
+            if isinstance(nested_cid, str) and nested_cid.strip():
+                return nested_cid.strip()
+    return None
+
+
+def _verify_slot_before_run(cfg: FleetConfig, slot: str) -> bool:
+    """Run the same checks as `agy-fleet verify` for the slot's assigned worktree."""
+    assigned_wt = cfg.slots[slot].worktree
+    if not assigned_wt:
+        print(
+            f"Refusing to start run: slot {slot!r} has no worktree assigned.",
+            file=sys.stderr,
+        )
+        return False
+    verify_rc = _cmd_verify(
+        argparse.Namespace(slot=slot, worktree=assigned_wt, json=False),
+        cfg,
+    )
+    if verify_rc != 0:
+        print(
+            f"Refusing to start run: verification failed for slot {slot!r}.",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def _run_headless(args: argparse.Namespace, cfg: FleetConfig, agy_args: list[str]) -> int:
+    if not args.brief:
+        print("Error: --brief <file> is required with --headless.", file=sys.stderr)
+        return 1
+    if args.conversation and args.continue_last:
+        print(
+            "Error: --conversation and --continue-last are mutually exclusive.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.timeout is not None and args.timeout <= 0:
+        print("Error: --timeout must be a positive number of seconds.", file=sys.stderr)
+        return 1
+
+    brief_path = expand_path(args.brief)
+    if not brief_path.is_file():
+        print(f"Error: brief file not found: {brief_path}", file=sys.stderr)
+        return 1
+    try:
+        brief_text = brief_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"Error: unable to read brief file {brief_path}: {exc}", file=sys.stderr)
+        return 1
+    if not brief_text.strip():
+        print(f"Error: brief file is empty: {brief_path}", file=sys.stderr)
+        return 1
+
+    try:
+        round_name = (
+            _validate_round_name(args.round)
+            if args.round
+            else datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        )
+        conversation_id: str | None = (
+            _validate_conversation_id(args.conversation.strip())
+            if args.conversation
+            else None
+        )
+        _ensure_slot_dirs(cfg, [args.slot])
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    state_dir = fleet_state_dir(cfg)
+    slot_dir = state_dir / "slots" / args.slot
+    inbox_dir = slot_dir / "inbox"
+    outbox_dir = slot_dir / "outbox"
+
+    if args.continue_last:
+        conv_path = outbox_dir / "conversation"
+        try:
+            last_conv = _safe_read_text_nofollow(state_dir, conv_path).strip()
+            conversation_id = _validate_conversation_id(last_conv)
+        except FileNotFoundError:
+            print(
+                f"Error: no previous conversation found at {conv_path} for --continue-last.",
+                file=sys.stderr,
+            )
+            return 1
+        except (OSError, ValueError) as exc:
+            print(f"Error: unable to read {conv_path}: {exc}", file=sys.stderr)
+            return 1
+
+    safe_brief_name = re.sub(r"[^A-Za-z0-9._-]", "_", brief_path.name) or "brief.md"
+    inbox_brief_path = inbox_dir / f"{round_name}-{safe_brief_name}"
+    round_dir = outbox_dir / round_name
+    stream_path = round_dir / "stream.jsonl"
+
+    try:
+        round_dir_fd = _safe_mkdir_nofollow(
+            state_dir,
+            round_dir,
+            overwrite=bool(args.overwrite),
+        )
+    except (OSError, ValueError) as exc:
+        print(f"Error: unsafe outbox round directory {round_dir}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        try:
+            _safe_lstat_check(stream_path, expect_dir=False)
+            stream_flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            stream_flags |= os.O_TRUNC if args.overwrite else os.O_EXCL
+            stream_fd = os.open(
+                stream_path.name,
+                stream_flags,
+                0o600,
+                dir_fd=round_dir_fd,
+            )
+            try:
+                if not stat.S_ISREG(os.fstat(stream_fd).st_mode):
+                    raise ValueError(f"Expected regular file at {stream_path}")
+            except Exception:
+                os.close(stream_fd)
+                raise
+        except (OSError, ValueError) as exc:
+            print(f"Error: unsafe outbox stream file {stream_path}: {exc}", file=sys.stderr)
+            return 1
+
+        try:
+            _safe_atomic_write_text(state_dir, inbox_brief_path, brief_text)
+        except (OSError, ValueError) as exc:
+            os.close(stream_fd)
+            print(f"Error: failed to stage brief in inbox: {exc}", file=sys.stderr)
+            return 1
+
+        svc = service_name(args.slot)
+        cmd = [
+            *_compose_base(cfg),
+            "exec",
+            "-T",
+            svc,
+            "agy",
+            "-p",
+            brief_text,
+            "--output-format",
+            "stream-json",
+        ]
+        if conversation_id:
+            cmd.append(f"--conversation={conversation_id}")
+        cmd.extend(agy_args)
+
+        started_at = datetime.now(timezone.utc).isoformat()
+        final_result_event: dict[str, object] | None = None
+        status_override: str | None = None
+        exit_code = 1
+        stream_error: str | None = None
+        proc: subprocess.Popen[str] | None = None
+        timer: threading.Timer | None = None
+        timed_out = False
+
+        try:
+            with os.fdopen(stream_fd, "w", encoding="utf-8") as stream_f:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+                if args.timeout is not None:
+                    def _on_timeout() -> None:
+                        nonlocal timed_out
+                        timed_out = True
+                        _stop_container_agy(cfg, svc, proc=proc)
+
+                    timer = threading.Timer(args.timeout, _on_timeout)
+                    timer.daemon = True
+                    timer.start()
+
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    stream_f.write(line)
+                    stream_f.flush()
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        event_obj = json.loads(stripped)
+                    except ValueError:
+                        continue
+                    if isinstance(event_obj, dict):
+                        found_cid = _extract_conversation_id(event_obj)
+                        if found_cid:
+                            conversation_id = _validate_conversation_id(found_cid)
+                        if event_obj.get("event") == "result" and isinstance(
+                            event_obj.get("result"), dict
+                        ):
+                            final_result_event = event_obj["result"]
+                try:
+                    raw_rc = proc.wait(timeout=2 if timed_out else None)
+                except TypeError:
+                    raw_rc = proc.wait()
+                exit_code = 128 + (-raw_rc) if raw_rc < 0 else raw_rc
+                if timed_out:
+                    status_override = "TIMEOUT"
+                    if exit_code == 0:
+                        exit_code = 124
+        except KeyboardInterrupt:
+            status_override = "INTERRUPTED"
+            exit_code = 130
+            _stop_container_agy(cfg, svc, proc=proc)
+        except (OSError, ValueError) as exc:
+            if timed_out:
+                status_override = "TIMEOUT"
+                exit_code = 124
+            else:
+                stream_error = str(exc)
+                status_override = "ERROR"
+                exit_code = 1
+                print(f"Error: headless run failed: {exc}", file=sys.stderr)
+                if proc is not None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait()
+                    except OSError:
+                        pass
+        finally:
+            if timer is not None:
+                timer.cancel()
+
+        finished_at = datetime.now(timezone.utc).isoformat()
+        status = status_override or (
+            str(final_result_event.get("status")) if final_result_event and final_result_event.get("status") else None
+        )
+        response_text = final_result_event.get("response") if final_result_event else None
+        result_payload = {
+            "slot": args.slot,
+            "round": round_name,
+            "conversation_id": conversation_id,
+            "exit_code": exit_code,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "status": status,
+            "response": response_text,
+            "result": final_result_event,
+        }
+        try:
+            _write_file_at_dir_fd(
+                round_dir_fd,
+                "result.json",
+                json.dumps(result_payload, indent=2) + "\n",
+            )
+            if conversation_id and stream_error is None:
+                _safe_atomic_write_text(
+                    state_dir,
+                    outbox_dir / "conversation",
+                    f"{conversation_id}\n",
+                )
+        except (OSError, ValueError) as exc:
+            print(f"Error: failed to write outbox result: {exc}", file=sys.stderr)
+            return 1
+
+        print(
+            f"Headless round {round_name!r} for slot {args.slot!r}: "
+            f"exit={exit_code} status={status or '-'} conversation={conversation_id or '-'} "
+            f"outbox={round_dir}"
+        )
+        return exit_code
+    finally:
+        os.close(round_dir_fd)
+
+
 def _cmd_run(args: argparse.Namespace, cfg: FleetConfig) -> int:
+    if args.headless and args.skip_verify:
+        print(
+            "Error: --skip-verify cannot be combined with --headless.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not args.headless and (
+        args.brief
+        or args.round
+        or args.continue_last
+        or args.conversation
+        or args.overwrite
+        or args.timeout is not None
+    ):
+        print(
+            "Error: --brief, --round, --conversation, --continue-last, --overwrite, and --timeout require --headless.",
+            file=sys.stderr,
+        )
+        return 1
+
     _resolve_slots_arg(cfg, args.slot)
-    svc = service_name(args.slot)
+
+    if not args.skip_verify and not _verify_slot_before_run(cfg, args.slot):
+        return 1
+
     agy_args = list(args.agy_args)
     if agy_args and agy_args[0] == "--":
         agy_args = agy_args[1:]
 
+    if args.headless:
+        return _run_headless(args, cfg, agy_args)
+
+    svc = service_name(args.slot)
     cmd = [*_compose_base(cfg), "exec"]
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         cmd.append("-T")
@@ -1394,7 +1877,47 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="Run agy inside slot container")
     p_run.add_argument("slot")
-    p_run.add_argument("agy_args", nargs=argparse.REMAINDER)
+    p_run.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run agy -p headlessly and record stream/result in outbox",
+    )
+    p_run.add_argument(
+        "--brief",
+        default=None,
+        help="Host brief file path (required with --headless)",
+    )
+    p_run.add_argument(
+        "--conversation",
+        default=None,
+        help="Conversation ID to resume",
+    )
+    p_run.add_argument(
+        "--continue-last",
+        action="store_true",
+        help="Resume conversation ID from slot outbox/conversation",
+    )
+    p_run.add_argument(
+        "--round",
+        default=None,
+        help="Outbox round directory name (default: UTC timestamp)",
+    )
+    p_run.add_argument(
+        "--skip-verify",
+        action="store_true",
+        help="Skip pre-launch verification (interactive mode only)",
+    )
+    p_run.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow reusing an existing outbox round directory",
+    )
+    p_run.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Optional timeout in seconds for headless runs",
+    )
 
     p_shell = sub.add_parser("shell", help="Open bash shell inside slot container")
     p_shell.add_argument("slot")
@@ -1423,9 +1946,47 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def _find_subcommand(argv: list[str]) -> tuple[int, str] | None:
+    """Return (index, command) of the first subcommand token in argv, if any."""
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--config":
+            i += 2
+            continue
+        if tok.startswith("--config="):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return i, tok
+    return None
+
+
+def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments with a version-independent `--` split for `run`."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    sub = _find_subcommand(raw_argv)
+    if sub is not None and sub[1] == "run":
+        run_idx = sub[0]
+        tail = raw_argv[run_idx + 1 :]
+        if "--" in tail:
+            sep = tail.index("--")
+            before_sep = raw_argv[: run_idx + 1] + tail[:sep]
+            after_sep = tail[sep + 1 :]
+            args = parser.parse_args(before_sep)
+            args.agy_args = after_sep
+            return args
+        args, unknown = parser.parse_known_args(raw_argv)
+        args.agy_args = unknown
+        return args
+    return parser.parse_args(raw_argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_cli_args(argv)
 
     cfg_path = (args.config or _default_config_path()).expanduser().resolve()
     cfg = load_config(cfg_path)

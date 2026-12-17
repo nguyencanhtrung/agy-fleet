@@ -1432,11 +1432,17 @@ _FORBIDDEN_ENV_VARS = (
     "GITLAB_ACCESS_TOKEN",
     "GH_ENTERPRISE_TOKEN",
     "GITHUB_ENTERPRISE_TOKEN",
+    "SSH_AUTH_SOCK",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
 )
+_FORBIDDEN_ENV_PREFIXES = ("GIT_CONFIG_",)
 
 _CRED_PROBE_SCRIPT = """
 bad=""
-for v in GH_TOKEN GITHUB_TOKEN GITLAB_TOKEN GITLAB_ACCESS_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; do
+for v in GH_TOKEN GITHUB_TOKEN GITLAB_TOKEN GITLAB_ACCESS_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN SSH_AUTH_SOCK GIT_ASKPASS SSH_ASKPASS GIT_SSH_COMMAND GIT_SSH; do
   eval "val=\\${$v:-}"
   if [ -n "$val" ]; then
     bad="$bad env:$v"
@@ -1448,6 +1454,124 @@ for f in "$HOME/.git-credentials" "$HOME/.netrc" "$xdg/git/credentials" "$xdg/gh
     bad="$bad file:$f"
   fi
 done
+if [ -d "$HOME/.ssh" ]; then
+  if [ ! -r "$HOME/.ssh" ] || [ ! -x "$HOME/.ssh" ]; then
+    bad="$bad dir:$HOME/.ssh(unreadable)"
+  elif ! command -v find >/dev/null 2>&1 || ! command -v grep >/dev/null 2>&1; then
+    bad="$bad dir:$HOME/.ssh(probe_unavailable)"
+  else
+    ssh_out=$(find "$HOME/.ssh" ! -type d -exec /bin/sh -c '
+      for f in "$@"; do
+        if [ ! -f "$f" ]; then
+          printf "file:%s(nonregular)\\n" "$f"
+          continue
+        fi
+        if [ ! -r "$f" ]; then
+          printf "file:%s(unreadable)\\n" "$f"
+          continue
+        fi
+        base="${f##*/}"
+        case "$base" in
+          id_*.pub) ;;
+          id_*)
+            printf "file:%s\\n" "$f"
+            continue
+            ;;
+        esac
+        if grep -q "PRIVATE KEY-----" "$f" 2>/dev/null; then
+          printf "file:%s\\n" "$f"
+        else
+          rc=$?
+          if [ "$rc" -gt 1 ]; then
+            printf "file:%s(unreadable)\\n" "$f"
+          fi
+        fi
+      done
+    ' sh {} + 2>/dev/null)
+    ssh_rc=$?
+    if [ -n "$ssh_out" ]; then
+      bad="$bad $ssh_out"
+    fi
+    if [ "$ssh_rc" -ne 0 ]; then
+      bad="$bad dir:$HOME/.ssh(scan_error)"
+    fi
+  fi
+fi
+has_url_userinfo() {
+  case "$1" in
+    *://*)
+      after="${1#*://}"
+      auth="${after%%/*}"
+      case "$auth" in
+        ?*@*) return 0 ;;
+      esac
+      ;;
+  esac
+  return 1
+}
+if command -v git >/dev/null 2>&1; then
+  us=$(printf '\\037')
+  git_out=$(
+    {
+      git config --global --includes --null --get-regexp '^(credential|http|url|includeif|core)\\.' 2>/dev/null
+      printf '__RC__:%d\\n' "$?"
+    } | tr '\\n\\0' '\\037\\n'
+  )
+  git_rc=1
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      __RC__:*)
+        git_rc="${line#__RC__:}"
+        git_rc="${git_rc%$us}"
+        continue
+        ;;
+    esac
+    key="${line%%$us*}"
+    val=""
+    case "$line" in
+      *"$us"*) val="${line#*$us}" ;;
+    esac
+    case "$key" in
+      credential.*)
+        bad="$bad gitconfig:credential.*"
+        ;;
+      http.extraheader|http.*.extraheader)
+        bad="$bad gitconfig:http.*.extraheader"
+        ;;
+      url.*.insteadof)
+        if has_url_userinfo "$key" || has_url_userinfo "$val"; then
+          bad="$bad gitconfig:url.*.insteadof"
+        fi
+        ;;
+      url.*.pushinsteadof)
+        if has_url_userinfo "$key" || has_url_userinfo "$val"; then
+          bad="$bad gitconfig:url.*.pushinsteadof"
+        fi
+        ;;
+      includeif.*)
+        bad="$bad gitconfig:includeif.*"
+        ;;
+      core.sshcommand)
+        bad="$bad gitconfig:core.sshcommand"
+        ;;
+      core.askpass)
+        bad="$bad gitconfig:core.askpass"
+        ;;
+    esac
+  done <<EOF
+$git_out
+EOF
+  if [ "$git_rc" -eq 1 ]; then
+    git_err=$(git config --global --includes --null --get-regexp '^(credential|http|url|includeif|core)\\.' 2>&1 >/dev/null)
+    err_rc=$?
+    if [ -n "$git_err" ] || [ "$err_rc" -ne 1 ]; then
+      bad="$bad gitconfig:error"
+    fi
+  elif [ "$git_rc" -ne 0 ]; then
+    bad="$bad gitconfig:error(exit:$git_rc)"
+  fi
+fi
 if [ -n "$bad" ]; then
   echo "$bad"
   exit 1
@@ -1623,7 +1747,7 @@ def _verify_inspect_env(config_obj: object) -> list[str]:
         if not isinstance(entry, str) or "=" not in entry:
             continue
         k, v = entry.split("=", 1)
-        if k in _FORBIDDEN_ENV_VARS and v:
+        if v and (k in _FORBIDDEN_ENV_VARS or k.startswith(_FORBIDDEN_ENV_PREFIXES)):
             found.append(f"env:{k}")
     return found
 

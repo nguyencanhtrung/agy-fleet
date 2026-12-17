@@ -294,10 +294,16 @@ def load_config(path: Path) -> FleetConfig:
         ),
     )
     if defaults.network_subnet:
+        # ponytail: IPv4 CIDR, /29 or wider (gateway + a few slots); no IPv6, no slot-count math
         try:
-            ipaddress.ip_network(defaults.network_subnet)
+            net = ipaddress.IPv4Network(defaults.network_subnet)
         except ValueError as exc:
             raise ValueError(f"Invalid [defaults] network_subnet: {exc}") from None
+        if "/" not in defaults.network_subnet or net.prefixlen > 29:
+            raise ValueError(
+                "Invalid [defaults] network_subnet: use an IPv4 CIDR of /29 or wider,"
+                f" e.g. 10.200.1.0/24 (got {defaults.network_subnet!r})"
+            )
 
     repos: dict[str, RepoConfig] = {}
     for name, r_raw in raw.get("repos", {}).items():

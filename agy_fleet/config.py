@@ -52,6 +52,7 @@ class FleetConfig:
     defaults: DefaultsConfig = field(default_factory=DefaultsConfig)
     repos: dict[str, RepoConfig] = field(default_factory=dict)
     slots: dict[str, SlotConfig] = field(default_factory=dict)
+    reviewer_argv: list[str] | None = None
 
 
 def expand_path(raw: str) -> Path:
@@ -314,11 +315,29 @@ def load_config(path: Path) -> FleetConfig:
             ),
         )
 
+    reviewer_argv: list[str] | None = None
+    if "reviewer" in raw:
+        rev_raw = raw["reviewer"]
+        if not isinstance(rev_raw, dict):
+            raise ValueError("Invalid [reviewer] section in fleet.toml: must be a table")
+        if "argv" in rev_raw:
+            raw_argv = rev_raw["argv"]
+            if (
+                not isinstance(raw_argv, list)
+                or not raw_argv
+                or not all(isinstance(item, str) and item != "" for item in raw_argv)
+            ):
+                raise ValueError(
+                    "Invalid [reviewer].argv in fleet.toml: must be a non-empty list of non-empty strings"
+                )
+            reviewer_argv = list(raw_argv)
+
     return FleetConfig(
         config_path=path,
         defaults=defaults,
         repos=repos,
         slots=slots,
+        reviewer_argv=reviewer_argv,
     )
 
 

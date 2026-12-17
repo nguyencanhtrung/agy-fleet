@@ -3047,6 +3047,13 @@ class TestRoundCommand(unittest.TestCase):
                 self.assertIn("-v1", diff2b)
                 self.assertIn("+v2", diff2b)
 
+                # Mark r2b reviewed before starting r3
+                args_rev2b = cli.parse_cli_args([
+                    "round", "a1", "--worktree", str(wt), "--issue", "iss8", "--reports", str(reports),
+                    "--mark-reviewed", "iss8-r2b",
+                ])
+                self.assertEqual(cli._cmd_round(args_rev2b, cfg), 0)
+
                 # Round 3 with --fresh -> does NOT pass --conversation
                 round_behavior["mode"] = "edit_r3"
                 args3 = cli.parse_cli_args([
@@ -3275,7 +3282,7 @@ class TestRoundCommand(unittest.TestCase):
             with redirect_stderr(io.StringIO()):
                 self.assertNotEqual(cli._cmd_round(args_mr_fail, cfg), 0)
 
-            # 2. Timeout status in headless_run
+            # 2. Timeout status in headless_run (2nd consecutive failed round -> exit 3)
             err2 = io.StringIO()
             with (
                 patch.object(cli, "_verify_slot_before_run", return_value=True),
@@ -3285,10 +3292,11 @@ class TestRoundCommand(unittest.TestCase):
                 redirect_stderr(err2),
             ):
                 rc2 = cli._cmd_round(args, cfg)
-            self.assertEqual(rc2, 124)
+            self.assertEqual(rc2, 3)
             self.assertIn("step=headless_run", err2.getvalue().strip().splitlines()[-1])
 
             # 3. Idle check: pkill doesn't clear -> restart succeeds -> pass, plus no worktree writes
+            args_pass = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "isse", "--brief", str(brief), "--reports", str(reports), "--override-stop"])
             top_n = {"n": 0}
 
             def restart_passes_run(cmd, *, capture=False, check=True, timeout=None):
@@ -3328,7 +3336,7 @@ class TestRoundCommand(unittest.TestCase):
                 redirect_stdout(io.StringIO()),
                 redirect_stderr(io.StringIO()),
             ):
-                rc3 = cli._cmd_round(args, cfg)
+                rc3 = cli._cmd_round(args_pass, cfg)
             self.assertEqual(rc3, 0)
             wt_after = sorted(p.relative_to(wt).as_posix() for p in wt.rglob("*"))
             self.assertEqual(wt_before, wt_after)
@@ -3395,12 +3403,13 @@ class TestRoundCommand(unittest.TestCase):
             self.assertEqual(sum2["failed_step"], "usage_before")
 
             # 3. Uncaught Exception in step -> _fail(step, <type>) without leaking message
+            args_ov = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issint", "--brief", str(brief), "--reports", str(reports), "--override-stop"])
             err3 = io.StringIO()
             with (
                 patch.object(cli, "_verify_slot_before_run", side_effect=RuntimeError("SECRET_TOKEN_XYZ")),
                 redirect_stderr(err3),
             ):
-                rc3 = cli._cmd_round(args, cfg)
+                rc3 = cli._cmd_round(args_ov, cfg)
             self.assertNotEqual(rc3, 0)
             self.assertIn("step=verify", err3.getvalue().strip().splitlines()[-1])
             self.assertNotIn("SECRET_TOKEN_XYZ", err3.getvalue())
@@ -3414,7 +3423,7 @@ class TestRoundCommand(unittest.TestCase):
                 patch.object(cli, "_verify_slot_before_run", return_value=False),
                 redirect_stderr(err4),
             ):
-                rc4 = cli._cmd_round(args, cfg)
+                rc4 = cli._cmd_round(args_ov, cfg)
             self.assertNotEqual(rc4, 0)
             state4 = json.loads((reports / "issint" / "state.json").read_text(encoding="utf-8"))
             round_names = [r["round"] for r in state4["rounds"]]
@@ -3635,6 +3644,11 @@ class TestRoundCommand(unittest.TestCase):
             self.assertFalse(any("sleep" in c[-1] for c in pkill_cmds))
             self.assertEqual((reports / "issm3" / "issm3-r1" / "usage-before.txt").read_text(encoding="utf-8"), "unavailable")
             self.assertIn(b"GIT binary patch", (reports / "issm3" / "issm3-r1" / "diff.patch").read_bytes())
+
+            # Mark issm3-r1 reviewed before starting round 2
+            args_mr1_ok = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issm3", "--reports", str(reports), "--mark-reviewed", "issm3-r1"])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cli._cmd_round(args_mr1_ok, cfg), 0)
 
             # M6: round 2 passes, mark-reviewed r2, then refuse moving prev backwards to r1
             class Edit2AgyPopen:
@@ -3977,6 +3991,1216 @@ class TestRoundCommand(unittest.TestCase):
             self.assertNotEqual(rc2, 0)
             self.assertIn("step=setup", err2.getvalue().strip().splitlines()[-1])
             self.assertFalse((reports / "issset" / "issset-r1").exists())
+
+
+class TestReviewAndReleaseCommands(unittest.TestCase):
+    def _setup_issue_env(self, root: Path, *, reviewer_toml: str = ""):
+        repo = root / "repo"
+        wt = root / "wt-a1"
+        _init_git_repo(repo)
+        subprocess.run(
+            ["git", "worktree", "add", "-q", "-b", "feat/r13", str(wt)],
+            cwd=repo,
+            check=True,
+        )
+        llmyard_home = root / "llmyard-home"
+        (llmyard_home / "state").mkdir(parents=True)
+        agy_bin = root / "agy"
+        agy_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+        cfg_path = root / "fleet.toml"
+        cfg_path.write_text(
+            f'[defaults]\nstate_dir = "{root / "state"}"\n'
+            f'agy_binary = "{agy_bin}"\n'
+            f'llmyard_home = "{llmyard_home}"\n\n'
+            f'[slots.a1]\nworktree = "{wt.resolve()}"\n'
+            + reviewer_toml,
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_path)
+        return cfg, wt
+
+    def _snapshot(self, wt: Path) -> str:
+        return cli._snapshot_worktree_tree(wt)
+
+    def _seed_round_state(
+        self,
+        reports: Path,
+        issue_id: str,
+        wt: Path,
+        base_tree: str,
+        prev_tree: str,
+        rounds: list[dict],
+        *,
+        last_round_number: int = 1,
+    ) -> Path:
+        issue_dir = reports / issue_id
+        issue_dir.mkdir(parents=True, exist_ok=True)
+        state = {
+            "issue": issue_id,
+            "slot": "a1",
+            "worktree": str(wt.resolve()),
+            "base_tree": base_tree,
+            "prev_tree": prev_tree,
+            "last_round_number": last_round_number,
+            "rounds": rounds,
+        }
+        (issue_dir / "state.json").write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        for r in rounds:
+            if r.get("status") == "passed":
+                rdir = issue_dir / r["round"]
+                rdir.mkdir(parents=True, exist_ok=True)
+                (rdir / "summary.json").write_text(
+                    json.dumps(
+                        {
+                            "issue": issue_id,
+                            "slot": "a1",
+                            "round": r["round"],
+                            "passed": True,
+                            "failed_step": None,
+                            "steps": [{"name": "verify", "passed": True, "detail": "ok"}],
+                            "trees": {"base": base_tree, "prev": prev_tree, "new": r["new_tree"]},
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                if not (rdir / "diff.patch").exists():
+                    (rdir / "diff.patch").write_text("diff --git a/x b/x\n", encoding="utf-8")
+                if isinstance(r.get("review"), dict) and not (rdir / "verdict.md").exists():
+                    rv = r["review"]
+                    (rdir / "verdict.md").write_text(
+                        f"VERDICT: {rv.get('verdict', 'PASS')}\n"
+                        f"COUNTS: blocker={rv.get('blocker', 0)} major={rv.get('major', 0)} minor={rv.get('minor', 0)}\n",
+                        encoding="utf-8",
+                    )
+        return issue_dir
+
+    def _sentinel_run(self, seen_git: list[list[str]] | None = None):
+        real_run = subprocess.run
+
+        def _guard(cmd, **kwargs):
+            if cmd and cmd[0] == "git":
+                if seen_git is not None:
+                    seen_git.append(list(cmd))
+                return real_run(cmd, **kwargs)
+            self.fail(f"Unexpected subprocess.run call: {cmd!r}")
+
+        return _guard
+
+    def _mock_reviewer_popen(
+        self,
+        handler,
+    ):
+        real_popen = subprocess.Popen
+
+        class _FakeProc:
+            def __init__(self, cmd, **kwargs):
+                if cmd and cmd[0] == "git":
+                    raise AssertionError("git should not use Popen here")
+                self.pid = 424242
+                self.returncode = 0
+                self._handler = handler
+                self._cmd = list(cmd)
+                self._kwargs = dict(kwargs)
+                self._timed_out = False
+
+            def communicate(self, input=None, timeout=None):
+                res = self._handler(self._cmd, self._kwargs, timeout, self._timed_out)
+                if isinstance(res, BaseException):
+                    self._timed_out = True
+                    raise res
+                rc, out, err = res
+                self.returncode = rc
+                return out, err
+
+        def _popen_guard(cmd, **kwargs):
+            if cmd and cmd[0] == "git":
+                return real_popen(cmd, **kwargs)
+            return _FakeProc(cmd, **kwargs)
+
+        return _popen_guard
+
+    def _sentinel_popen(self):
+        real_popen = subprocess.Popen
+
+        def _guard(cmd, **kwargs):
+            if cmd and cmd[0] == "git":
+                return real_popen(cmd, **kwargs)
+            self.fail(f"Unexpected subprocess.Popen call: {cmd!r}")
+
+        return _guard
+
+    def test_ac1_round_blocks_unreviewed_passed_but_allows_zero_change_and_failed(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, wt = self._setup_issue_env(root)
+            reports = root / "reports"
+            brief = root / "brief.md"
+            brief.write_text("Do work\n", encoding="utf-8")
+
+            base_tree = self._snapshot(wt)
+            (wt / "changed.txt").write_text("v1\n", encoding="utf-8")
+            new_tree = self._snapshot(wt)
+
+            # Unreviewed passed round with new_tree != prev_tree -> blocked with step=setup
+            self._seed_round_state(
+                reports,
+                "iss13",
+                wt,
+                base_tree,
+                base_tree,
+                [
+                    {
+                        "round": "iss13-r1",
+                        "number": 1,
+                        "attempt": 1,
+                        "status": "passed",
+                        "failed_step": None,
+                        "new_tree": new_tree,
+                        "conversation_id": "conv-1",
+                    }
+                ],
+                last_round_number=1,
+            )
+            args = cli.parse_cli_args([
+                "round", "a1", "--worktree", str(wt), "--issue", "iss13",
+                "--brief", str(brief), "--reports", str(reports),
+            ])
+            err = io.StringIO()
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=False) as mock_verify,
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stderr(err),
+            ):
+                rc = cli._cmd_round(args, cfg)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("step=setup", err.getvalue())
+            self.assertIn("iss13-r1", err.getvalue())
+            self.assertFalse((reports / "iss13" / "iss13-r2").exists())
+            mock_verify.assert_not_called()
+
+            # Zero-change passed round (new_tree == prev_tree) -> NOT blocked
+            self._seed_round_state(
+                reports,
+                "iss13z",
+                wt,
+                base_tree,
+                base_tree,
+                [
+                    {
+                        "round": "iss13z-r1",
+                        "number": 1,
+                        "attempt": 1,
+                        "status": "passed",
+                        "failed_step": None,
+                        "new_tree": base_tree,
+                        "conversation_id": "conv-1",
+                    }
+                ],
+                last_round_number=1,
+            )
+            args_z = cli.parse_cli_args([
+                "round", "a1", "--worktree", str(wt), "--issue", "iss13z",
+                "--brief", str(brief), "--reports", str(reports),
+            ])
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=False),
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stderr(io.StringIO()),
+            ):
+                cli._cmd_round(args_z, cfg)
+            # Reached verify (not blocked at setup) and created iss13z-r2
+            self.assertTrue((reports / "iss13z" / "iss13z-r2").exists())
+
+            # Failed round after reviewed passed round -> NOT blocked
+            self._seed_round_state(
+                reports,
+                "iss13f",
+                wt,
+                base_tree,
+                new_tree,
+                [
+                    {
+                        "round": "iss13f-r1",
+                        "number": 1,
+                        "attempt": 1,
+                        "status": "passed",
+                        "failed_step": None,
+                        "new_tree": new_tree,
+                        "conversation_id": "conv-1",
+                    },
+                    {
+                        "round": "iss13f-r2",
+                        "number": 2,
+                        "attempt": 1,
+                        "status": "failed",
+                        "failed_step": "headless_run",
+                        "new_tree": None,
+                        "conversation_id": "conv-1",
+                    },
+                ],
+                last_round_number=1,
+            )
+            args_f = cli.parse_cli_args([
+                "round", "a1", "--worktree", str(wt), "--issue", "iss13f",
+                "--brief", str(brief), "--reports", str(reports),
+            ])
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=False),
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stderr(io.StringIO()),
+            ):
+                cli._cmd_round(args_f, cfg)
+            self.assertTrue((reports / "iss13f" / "iss13f-r2b").exists())
+
+    def test_ac2_ac3_review_success_and_custom_argv(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, wt = self._setup_issue_env(root)
+            reports = root / "reports"
+            ctx = root / "context.md"
+            ctx.write_text("Issue 13 context\n", encoding="utf-8")
+
+            base_tree = self._snapshot(wt)
+            (wt / "f1.txt").write_text("hello\n", encoding="utf-8")
+            r1_tree = self._snapshot(wt)
+
+            issue_dir = self._seed_round_state(
+                reports,
+                "iss13",
+                wt,
+                base_tree,
+                base_tree,
+                [
+                    {
+                        "round": "iss13-r1",
+                        "number": 1,
+                        "attempt": 1,
+                        "status": "passed",
+                        "failed_step": None,
+                        "new_tree": r1_tree,
+                        "conversation_id": "conv-1",
+                    }
+                ],
+                last_round_number=1,
+            )
+
+            seen_calls: list[tuple[list[str], dict]] = []
+
+            def fake_reviewer_r1(cmd, kwargs, timeout, timed_out):
+                seen_calls.append((list(cmd), dict(kwargs)))
+                payload = {
+                    "result": "VERDICT: FAIL\nCOUNTS: blocker=1 major=0 minor=2\n- B1: bug\n",
+                    "usage": {"input_tokens": 100, "output_tokens": 50},
+                    "total_cost_usd": 0.12,
+                }
+                return 0, json.dumps(payload), ""
+
+            args1 = cli.parse_cli_args([
+                "review", "--issue", "iss13", "--worktree", str(wt),
+                "--reports", str(reports), "--context", str(ctx),
+            ])
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(fake_reviewer_r1)),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc1 = cli._cmd_review(args1, cfg)
+            self.assertEqual(rc1, 1)
+            cmd1, kw1 = seen_calls[-1]
+            self.assertEqual(cmd1[:-1], cli.DEFAULT_REVIEWER_ARGV)
+            self.assertEqual(Path(kw1["cwd"]).resolve(), wt.resolve())
+            self.assertEqual(kw1["stdin"], subprocess.DEVNULL)
+            self.assertTrue(kw1.get("start_new_session"))
+            prompt1 = cmd1[-1]
+            self.assertIn(str(ctx.resolve()), prompt1)
+            self.assertIn(str(issue_dir / "iss13-r1" / "diff.patch"), prompt1)
+            self.assertIn("read report files without following links", prompt1.lower())
+            self.assertIn("Round 1 full review", prompt1)
+            self.assertIn("VERDICT: PASS|FAIL", prompt1)
+            self.assertIn("COUNTS: blocker=<n> major=<n> minor=<n>", prompt1)
+            self.assertIn(
+                "PASS if and only if blocker=0 and major=0; FAIL requires blocker+major>0",
+                prompt1,
+            )
+
+            r1_dir = issue_dir / "iss13-r1"
+            self.assertTrue((r1_dir / "review.json").is_file())
+            self.assertTrue((r1_dir / "verdict.md").read_text(encoding="utf-8").startswith("VERDICT: FAIL"))
+            usage1 = json.loads((r1_dir / "review-usage.json").read_text(encoding="utf-8"))
+            self.assertEqual(usage1["total_cost_usd"], 0.12)
+            self.assertEqual(usage1["usage"]["input_tokens"], 100)
+
+            state1 = json.loads((issue_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state1["prev_tree"], r1_tree)
+            self.assertEqual(
+                state1["rounds"][0]["review"],
+                {"verdict": "FAIL", "blocker": 1, "major": 0, "minor": 2},
+            )
+
+            # Running review again immediately -> nothing to review (step=setup, exit 2)
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stderr(io.StringIO()) as err_dup,
+            ):
+                rc_dup = cli._cmd_review(args1, cfg)
+            self.assertEqual(rc_dup, 2)
+            self.assertIn("step=setup", err_dup.getvalue())
+
+            # Worktree mismatch refused (step=setup, exit 2)
+            other_wt = root / "other-wt"
+            other_wt.mkdir()
+            args_bad_wt = cli.parse_cli_args([
+                "review", "--issue", "iss13", "--worktree", str(other_wt),
+                "--reports", str(reports), "--context", str(ctx),
+            ])
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stderr(io.StringIO()) as err_wt,
+            ):
+                self.assertEqual(cli._cmd_review(args_bad_wt, cfg), 2)
+            self.assertIn("step=setup", err_wt.getvalue())
+
+            # Custom [reviewer] argv in fleet.toml + r2 includes previous verdict.md and delta scope
+            cfg_custom_path = root / "fleet-custom.toml"
+            cfg_custom_path.write_text(
+                f'[defaults]\nstate_dir = "{root / "state"}"\n'
+                f'[slots.a1]\nworktree = "{wt.resolve()}"\n'
+                f'[reviewer]\nargv = ["my-reviewer", "--json"]\n',
+                encoding="utf-8",
+            )
+            cfg_custom = load_config(cfg_custom_path)
+            (wt / "f1.txt").write_text("fixed\n", encoding="utf-8")
+            r2_tree = self._snapshot(wt)
+            state1["rounds"].append({
+                "round": "iss13-r2",
+                "number": 2,
+                "attempt": 1,
+                "status": "passed",
+                "failed_step": None,
+                "new_tree": r2_tree,
+                "conversation_id": "conv-1",
+            })
+            state1["last_round_number"] = 2
+            (issue_dir / "state.json").write_text(json.dumps(state1, indent=2) + "\n", encoding="utf-8")
+            r2_dir = issue_dir / "iss13-r2"
+            r2_dir.mkdir()
+            (r2_dir / "summary.json").write_text(
+                json.dumps({
+                    "issue": "iss13", "slot": "a1", "round": "iss13-r2",
+                    "passed": True, "failed_step": None,
+                    "steps": [{"name": "verify", "passed": True, "detail": "ok"}],
+                    "trees": {"base": base_tree, "prev": r1_tree, "new": r2_tree},
+                }),
+                encoding="utf-8",
+            )
+            (r2_dir / "diff.patch").write_text("diff --git a/f1.txt b/f1.txt\n", encoding="utf-8")
+
+            def fake_reviewer_r2(cmd, kwargs, timeout, timed_out):
+                seen_calls.append((list(cmd), dict(kwargs)))
+                return 0, json.dumps({"result": "VERDICT: PASS\nCOUNTS: blocker=0 major=0 minor=0\n"}), ""
+
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(fake_reviewer_r2)),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc2 = cli._cmd_review(args1, cfg_custom)
+            self.assertEqual(rc2, 0)
+            cmd2, _ = seen_calls[-1]
+            self.assertEqual(cmd2[:-1], ["my-reviewer", "--json"])
+            self.assertIn(str(r1_dir / "verdict.md"), cmd2[-1])
+            self.assertIn("delta", cmd2[-1].lower())
+            self.assertIn("callers/usages", cmd2[-1].lower())
+
+    def test_ac3_review_failure_modes_and_symlinks(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, wt = self._setup_issue_env(root)
+            reports = root / "reports"
+            ctx = root / "context.md"
+            ctx.write_text("ctx\n", encoding="utf-8")
+
+            base_tree = self._snapshot(wt)
+            (wt / "f.txt").write_text("v1\n", encoding="utf-8")
+            r1_tree = self._snapshot(wt)
+            issue_dir = self._seed_round_state(
+                reports, "issf", wt, base_tree, base_tree,
+                [{
+                    "round": "issf-r1", "number": 1, "attempt": 1,
+                    "status": "passed", "failed_step": None, "new_tree": r1_tree,
+                }],
+            )
+            args = cli.parse_cli_args([
+                "review", "--issue", "issf", "--worktree", str(wt),
+                "--reports", str(reports), "--context", str(ctx), "--timeout", "10",
+            ])
+
+            # 1. Non-zero exit
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(lambda c, k, t, to: (1, "err", "boom"))),
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(cli._cmd_review(args, cfg), 2)
+            self.assertIn("step=review", err.getvalue())
+            self.assertEqual(json.loads((issue_dir / "state.json").read_text())["prev_tree"], base_tree)
+
+            # 2. Timeout -> kills process group (SIGTERM -> SIGKILL) and reports step=review
+            killpg_calls: list[tuple[int, int]] = []
+
+            def timeout_handler(cmd, kwargs, timeout, timed_out):
+                if not timed_out:
+                    raise subprocess.TimeoutExpired(cmd, timeout, output="partial")
+                raise subprocess.TimeoutExpired(cmd, timeout)
+
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(timeout_handler)),
+                patch.object(cli.os, "killpg", side_effect=lambda pgid, sig: killpg_calls.append((pgid, sig))),
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(cli._cmd_review(args, cfg), 2)
+            self.assertIn("step=review", err.getvalue())
+            self.assertIn((424242, cli.signal.SIGTERM), killpg_calls)
+            self.assertIn((424242, cli.signal.SIGKILL), killpg_calls)
+
+            # Unknown issue -> fails step=setup without creating .lock dir/file (m7)
+            args_unk = cli.parse_cli_args([
+                "review", "--issue", "unknown_iss", "--worktree", str(wt),
+                "--reports", str(reports), "--context", str(ctx),
+            ])
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stderr(io.StringIO()) as err_unk,
+            ):
+                self.assertEqual(cli._cmd_review(args_unk, cfg), 2)
+            self.assertIn("step=setup", err_unk.getvalue())
+            self.assertFalse((reports / "unknown_iss").exists())
+
+            # 2b. KeyboardInterrupt during communicate -> killpg SIGTERM then SIGKILL, exit 130, clean stderr, state unchanged (m5)
+            killpg_int: list[tuple[int, int]] = []
+            int_calls = {"n": 0}
+
+            def interrupt_handler(cmd, kwargs, timeout, timed_out):
+                int_calls["n"] += 1
+                if int_calls["n"] == 1:
+                    raise KeyboardInterrupt()
+                raise subprocess.TimeoutExpired(cmd, timeout)
+
+            err_int = io.StringIO()
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(interrupt_handler)),
+                patch.object(cli.os, "killpg", side_effect=lambda pgid, sig: killpg_int.append((pgid, sig))),
+                redirect_stderr(err_int),
+            ):
+                self.assertEqual(cli._cmd_review(args, cfg), 130)
+            self.assertIn("Review failed: step=review (interrupted)", err_int.getvalue())
+            self.assertIn((424242, cli.signal.SIGTERM), killpg_int)
+            self.assertIn((424242, cli.signal.SIGKILL), killpg_int)
+            self.assertEqual(json.loads((issue_dir / "state.json").read_text())["prev_tree"], base_tree)
+
+            # 2c. SIGTERM/SIGHUP during communicate -> killpg SIGTERM/SIGKILL, handler restored, exit 130, state unchanged (m5)
+            for sig_to_test in (cli.signal.SIGTERM, cli.signal.SIGHUP):
+                killpg_sig: list[tuple[int, int]] = []
+                sig_calls = {"n": 0}
+
+                def sig_handler(cmd, kwargs, timeout, timed_out):
+                    sig_calls["n"] += 1
+                    if sig_calls["n"] == 1:
+                        os.kill(os.getpid(), sig_to_test)
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+
+                sentinel_sig = lambda _s, _f: None
+                orig_sig = cli.signal.signal(sig_to_test, sentinel_sig)
+                err_sig = io.StringIO()
+                try:
+                    with (
+                        patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                        patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(sig_handler)),
+                        patch.object(cli.os, "killpg", side_effect=lambda pgid, sig: killpg_sig.append((pgid, sig))),
+                        redirect_stderr(err_sig),
+                    ):
+                        self.assertEqual(cli._cmd_review(args, cfg), 130)
+                    self.assertIs(cli.signal.getsignal(sig_to_test), sentinel_sig)
+                finally:
+                    cli.signal.signal(sig_to_test, orig_sig)
+                self.assertIn("Review failed: step=review (interrupted)", err_sig.getvalue())
+                self.assertIn((424242, cli.signal.SIGTERM), killpg_sig)
+                self.assertIn((424242, cli.signal.SIGKILL), killpg_sig)
+                self.assertEqual(json.loads((issue_dir / "state.json").read_text())["prev_tree"], base_tree)
+
+            # 3. Invalid JSON
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(lambda c, k, t, to: (0, "{not json", ""))),
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(cli._cmd_review(args, cfg), 2)
+            self.assertIn("step=review", err.getvalue())
+
+            # 4. Missing 'result'
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(lambda c, k, t, to: (0, json.dumps({"usage": {}}), ""))),
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(cli._cmd_review(args, cfg), 2)
+            self.assertIn("step=review", err.getvalue())
+
+            # 5. Missing COUNTS
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(lambda c, k, t, to: (0, json.dumps({"result": "VERDICT: PASS\n"}), ""))),
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(cli._cmd_review(args, cfg), 2)
+            self.assertIn("step=review", err.getvalue())
+
+            # 6. PASS with blocker > 0
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(lambda c, k, t, to: (0, json.dumps({"result": "VERDICT: PASS\nCOUNTS: blocker=1 major=0 minor=0\n"}), ""))),
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(cli._cmd_review(args, cfg), 2)
+            self.assertIn("step=review", err.getvalue())
+
+            # 7. FAIL with blocker=0 and major=0 rejected (MINOR-5)
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(lambda c, k, t, to: (0, json.dumps({"result": "VERDICT: FAIL\nCOUNTS: blocker=0 major=0 minor=2\n"}), ""))),
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(cli._cmd_review(args, cfg), 2)
+            self.assertIn("step=review", err.getvalue())
+
+            # 8. Invalid summary.json validated BEFORE spawning reviewer (MINOR-4)
+            r1_dir = issue_dir / "issf-r1"
+            orig_summary = (r1_dir / "summary.json").read_text(encoding="utf-8")
+            (r1_dir / "summary.json").write_text(json.dumps({"round": "issf-r1", "passed": False}), encoding="utf-8")
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(cli._cmd_review(args, cfg), 2)
+            self.assertIn("step=setup", err.getvalue())
+            (r1_dir / "summary.json").write_text(orig_summary, encoding="utf-8")
+
+            # 9. Symlinked verdict.md refused
+            victim = root / "victim.txt"
+            victim.write_text("keep\n", encoding="utf-8")
+            (r1_dir / "verdict.md").symlink_to(victim)
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(lambda c, k, t, to: (0, json.dumps({"result": "VERDICT: PASS\nCOUNTS: blocker=0 major=0 minor=0\n"}), ""))),
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(cli._cmd_review(args, cfg), 2)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "keep\n")
+            self.assertEqual(json.loads((issue_dir / "state.json").read_text())["prev_tree"], base_tree)
+
+            # 10. Symlinked or missing previous verdict.md in r2 fails closed with step=setup (MINOR-3)
+            (r1_dir / "verdict.md").unlink()
+            (wt / "f.txt").write_text("v2\n", encoding="utf-8")
+            r2_tree = self._snapshot(wt)
+            iss_m3 = self._seed_round_state(
+                reports, "issm3v", wt, base_tree, r1_tree,
+                [
+                    {"round": "issm3v-r1", "number": 1, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": r1_tree, "review": {"verdict": "FAIL", "blocker": 1, "major": 0, "minor": 0}},
+                    {"round": "issm3v-r2", "number": 2, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": r2_tree},
+                ],
+                last_round_number=2,
+            )
+            args_m3 = cli.parse_cli_args([
+                "review", "--issue", "issm3v", "--worktree", str(wt),
+                "--reports", str(reports), "--context", str(ctx),
+            ])
+            # Missing prior verdict.md -> step=setup, reviewer not called
+            (iss_m3 / "issm3v-r1" / "verdict.md").unlink()
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stderr(io.StringIO()) as err_m3,
+            ):
+                self.assertEqual(cli._cmd_review(args_m3, cfg), 2)
+            self.assertIn("step=setup", err_m3.getvalue())
+            # Symlinked prior verdict.md -> step=setup, reviewer not called
+            (iss_m3 / "issm3v-r1" / "verdict.md").symlink_to(victim)
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stderr(io.StringIO()) as err_m3s,
+            ):
+                self.assertEqual(cli._cmd_review(args_m3, cfg), 2)
+            self.assertIn("step=setup", err_m3s.getvalue())
+
+            # 10b. Tampered round name in state.json -> step=setup "Invalid round name" even if reports/escape/verdict.md exists (m4)
+            (reports / "escape").mkdir(exist_ok=True)
+            (reports / "escape" / "verdict.md").write_text("VERDICT: PASS\nCOUNTS: blocker=0 major=0 minor=0\n", encoding="utf-8")
+            st_m3 = json.loads((iss_m3 / "state.json").read_text())
+            st_m3["rounds"][0]["round"] = "../escape"
+            (iss_m3 / "state.json").write_text(json.dumps(st_m3, indent=2) + "\n", encoding="utf-8")
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stderr(io.StringIO()) as err_m4,
+            ):
+                self.assertEqual(cli._cmd_review(args_m3, cfg), 2)
+            self.assertIn("step=setup", err_m4.getvalue())
+            self.assertIn("Invalid round name", err_m4.getvalue())
+
+            # 10c. _sigterm_as_keyboard_interrupt: SIG_IGN preserved and getsignal/signal returning None not restored
+            orig_hup = cli.signal.signal(cli.signal.SIGHUP, cli.signal.SIG_IGN)
+            try:
+                with cli._sigterm_as_keyboard_interrupt(include_sighup=True):
+                    self.assertIs(cli.signal.getsignal(cli.signal.SIGHUP), cli.signal.SIG_IGN)
+                self.assertIs(cli.signal.getsignal(cli.signal.SIGHUP), cli.signal.SIG_IGN)
+            finally:
+                cli.signal.signal(cli.signal.SIGHUP, orig_hup)
+
+            with (
+                patch.object(cli.signal, "getsignal", return_value=None),
+                patch.object(cli.signal, "signal", return_value=None) as mock_sig,
+            ):
+                with cli._sigterm_as_keyboard_interrupt(include_sighup=True):
+                    pass
+            # Installed twice (SIGTERM, SIGHUP), restored zero times because prev was None
+            self.assertEqual(mock_sig.call_count, 2)
+
+            # 11. Symlinked round dir refused
+            shutil.rmtree(r1_dir)
+            real_target = root / "real_target"
+            real_target.mkdir()
+            r1_dir.symlink_to(real_target)
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(cli._cmd_review(args, cfg), 2)
+
+    def test_ac4_stop_rules_review_and_round(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, wt = self._setup_issue_env(root)
+            reports = root / "reports"
+            ctx = root / "context.md"
+            ctx.write_text("ctx\n", encoding="utf-8")
+
+            base_tree = self._snapshot(wt)
+            (wt / "a.txt").write_text("1\n", encoding="utf-8")
+            t1 = self._snapshot(wt)
+            (wt / "a.txt").write_text("2\n", encoding="utf-8")
+            t2 = self._snapshot(wt)
+            (wt / "a.txt").write_text("3\n", encoding="utf-8")
+            t3 = self._snapshot(wt)
+
+            # 1. 3 reviewed rounds without PASS -> STOP exit 3
+            self._seed_round_state(
+                reports, "iss_s1", wt, base_tree, t2,
+                [
+                    {"round": "iss_s1-r1", "number": 1, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": t1, "review": {"verdict": "FAIL", "blocker": 3, "major": 0, "minor": 0}},
+                    {"round": "iss_s1-r2", "number": 2, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": t2, "review": {"verdict": "FAIL", "blocker": 2, "major": 0, "minor": 0}},
+                    {"round": "iss_s1-r3", "number": 3, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": t3},
+                ],
+                last_round_number=3,
+            )
+            args1 = cli.parse_cli_args(["review", "--issue", "iss_s1", "--worktree", str(wt), "--reports", str(reports), "--context", str(ctx)])
+            out1 = io.StringIO()
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(lambda c, k, t, to: (0, json.dumps({"result": "VERDICT: FAIL\nCOUNTS: blocker=1 major=0 minor=0\n"}), ""))),
+                redirect_stdout(out1),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc1 = cli._cmd_review(args1, cfg)
+            self.assertEqual(rc1, 3)
+            self.assertIn("STOP: 3 reviewed rounds without PASS", out1.getvalue())
+
+            # 1b. round also stops with exit 3 on 3 reviewed FAILs without creating round dir (MAJOR-1)
+            brief = root / "brief.md"
+            brief.write_text("do\n", encoding="utf-8")
+            args_r_s1 = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "iss_s1", "--brief", str(brief), "--reports", str(reports)])
+            out_r_s1 = io.StringIO()
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=False),
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stdout(out_r_s1),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_r_s1 = cli._cmd_round(args_r_s1, cfg)
+            self.assertEqual(rc_r_s1, 3)
+            self.assertIn("STOP: 3 reviewed rounds without PASS", out_r_s1.getvalue())
+            self.assertFalse((reports / "iss_s1" / "iss_s1-r4").exists())
+
+            # 2. PASS never prints STOP even with 2 prior FAILs:
+            self._seed_round_state(
+                reports, "iss_sp", wt, base_tree, t2,
+                [
+                    {"round": "iss_sp-r1", "number": 1, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": t1, "review": {"verdict": "FAIL", "blocker": 1, "major": 0, "minor": 0}},
+                    {"round": "iss_sp-r2", "number": 2, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": t2, "review": {"verdict": "FAIL", "blocker": 1, "major": 0, "minor": 0}},
+                    {"round": "iss_sp-r3", "number": 3, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": t3},
+                ],
+                last_round_number=3,
+            )
+            args_p = cli.parse_cli_args(["review", "--issue", "iss_sp", "--worktree", str(wt), "--reports", str(reports), "--context", str(ctx)])
+            out_p = io.StringIO()
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(lambda c, k, t, to: (0, json.dumps({"result": "VERDICT: PASS\nCOUNTS: blocker=0 major=0 minor=1\n"}), ""))),
+                redirect_stdout(out_p),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_p = cli._cmd_review(args_p, cfg)
+            self.assertEqual(rc_p, 0)
+            self.assertNotIn("STOP:", out_p.getvalue())
+
+            # 3. Non-dropping blocker+major on 3 consecutive FAILs ([FAIL(1), FAIL(1), FAIL(1)]) -> STOP exit 3
+            self._seed_round_state(
+                reports, "iss_s2", wt, base_tree, t2,
+                [
+                    {"round": "iss_s2-r1", "number": 1, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": t1, "review": {"verdict": "FAIL", "blocker": 1, "major": 0, "minor": 0}},
+                    {"round": "iss_s2-r2", "number": 2, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": t2, "review": {"verdict": "FAIL", "blocker": 1, "major": 0, "minor": 0}},
+                    {"round": "iss_s2-r3", "number": 3, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": t3},
+                ],
+                last_round_number=3,
+            )
+            args2 = cli.parse_cli_args(["review", "--issue", "iss_s2", "--worktree", str(wt), "--reports", str(reports), "--context", str(ctx)])
+            out2 = io.StringIO()
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(lambda c, k, t, to: (0, json.dumps({"result": "VERDICT: FAIL\nCOUNTS: blocker=1 major=0 minor=0\n"}), ""))),
+                redirect_stdout(out2),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc2 = cli._cmd_review(args2, cfg)
+            self.assertEqual(rc2, 3)
+            self.assertIn("STOP: blocker/major did not drop for 2 rounds", out2.getvalue())
+
+            # 3b. round also stops with exit 3 on non-dropping blocker+major without creating round dir (MAJOR-1)
+            args_r_s2 = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "iss_s2", "--brief", str(brief), "--reports", str(reports)])
+            out_r_s2 = io.StringIO()
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=False),
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stdout(out_r_s2),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_r_s2 = cli._cmd_round(args_r_s2, cfg)
+            self.assertEqual(rc_r_s2, 3)
+            self.assertIn("STOP: blocker/major did not drop for 2 rounds", out_r_s2.getvalue())
+            self.assertFalse((reports / "iss_s2" / "iss_s2-r4").exists())
+
+            # 3c. End-to-end M2: [PASS, FAIL(1), FAIL(1)] -> STOP via _cmd_review; [PASS, PASS, PASS] -> no STOP
+            self._seed_round_state(
+                reports, "iss_pff", wt, base_tree, t2,
+                [
+                    {"round": "iss_pff-r1", "number": 1, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": t1, "review": {"verdict": "PASS", "blocker": 0, "major": 0, "minor": 0}},
+                    {"round": "iss_pff-r2", "number": 2, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": t2, "review": {"verdict": "FAIL", "blocker": 1, "major": 0, "minor": 0}},
+                    {"round": "iss_pff-r3", "number": 3, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": t3},
+                ],
+                last_round_number=3,
+            )
+            args_pff = cli.parse_cli_args(["review", "--issue", "iss_pff", "--worktree", str(wt), "--reports", str(reports), "--context", str(ctx)])
+            out_pff = io.StringIO()
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(lambda c, k, t, to: (0, json.dumps({"result": "VERDICT: FAIL\nCOUNTS: blocker=1 major=0 minor=0\n"}), ""))),
+                redirect_stdout(out_pff),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_pff = cli._cmd_review(args_pff, cfg)
+            self.assertEqual(rc_pff, 3)
+            self.assertIn("STOP: blocker/major did not drop for 2 rounds", out_pff.getvalue())
+
+            self._seed_round_state(
+                reports, "iss_ppp", wt, base_tree, t2,
+                [
+                    {"round": "iss_ppp-r1", "number": 1, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": t1, "review": {"verdict": "PASS", "blocker": 0, "major": 0, "minor": 0}},
+                    {"round": "iss_ppp-r2", "number": 2, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": t2, "review": {"verdict": "PASS", "blocker": 0, "major": 0, "minor": 0}},
+                    {"round": "iss_ppp-r3", "number": 3, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": t3},
+                ],
+                last_round_number=3,
+            )
+            args_ppp = cli.parse_cli_args(["review", "--issue", "iss_ppp", "--worktree", str(wt), "--reports", str(reports), "--context", str(ctx)])
+            out_ppp = io.StringIO()
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(lambda c, k, t, to: (0, json.dumps({"result": "VERDICT: PASS\nCOUNTS: blocker=0 major=0 minor=0\n"}), ""))),
+                redirect_stdout(out_ppp),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_ppp = cli._cmd_review(args_ppp, cfg)
+            self.assertEqual(rc_ppp, 0)
+            self.assertNotIn("STOP:", out_ppp.getvalue())
+            args_r_ppp = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "iss_ppp", "--brief", str(brief), "--reports", str(reports)])
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=False),
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_r_ppp = cli._cmd_round(args_r_ppp, cfg)
+            self.assertEqual(rc_r_ppp, 1)
+
+            # 4. Round: single failure after a pass -> returns 1 (not 3), no STOP
+            self._seed_round_state(
+                reports, "iss_rf1", wt, base_tree, t1,
+                [
+                    {"round": "iss_rf1-r1", "number": 1, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": t1, "review": {"verdict": "PASS", "blocker": 0, "major": 0, "minor": 0}},
+                ],
+                last_round_number=1,
+            )
+            args_rf1 = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "iss_rf1", "--brief", str(brief), "--reports", str(reports)])
+            out_rf1 = io.StringIO()
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=False),
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stdout(out_rf1),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_rf1 = cli._cmd_round(args_rf1, cfg)
+            self.assertEqual(rc_rf1, 1)
+            self.assertNotIn("STOP:", out_rf1.getvalue())
+
+            # 5. Round: 2 consecutive failed rounds -> STOP exit 3
+            self._seed_round_state(
+                reports, "iss_rf", wt, base_tree, base_tree,
+                [
+                    {"round": "iss_rf-r1", "number": 1, "attempt": 1, "status": "failed", "failed_step": "verify", "new_tree": None},
+                ],
+                last_round_number=0,
+            )
+            args_rf = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "iss_rf", "--brief", str(brief), "--reports", str(reports)])
+            out_rf = io.StringIO()
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=False),
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stdout(out_rf),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_rf = cli._cmd_round(args_rf, cfg)
+            self.assertEqual(rc_rf, 3)
+            self.assertIn("STOP: 2 consecutive failed rounds", out_rf.getvalue())
+
+            # 5b. Re-running round after 2 consecutive failed rounds stops before launch (m2), unless --override-stop
+            out_rf_pre = io.StringIO()
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=False) as mock_v_pre,
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stdout(out_rf_pre),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_rf_pre = cli._cmd_round(args_rf, cfg)
+            self.assertEqual(rc_rf_pre, 3)
+            self.assertIn("STOP: 2 consecutive failed rounds", out_rf_pre.getvalue())
+            self.assertFalse((reports / "iss_rf" / "iss_rf-r1c").exists())
+            mock_v_pre.assert_not_called()
+
+            args_rf_ov = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "iss_rf", "--brief", str(brief), "--reports", str(reports), "--override-stop"])
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=False),
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                cli._cmd_round(args_rf_ov, cfg)
+            sum_ov = json.loads((reports / "iss_rf" / "iss_rf-r1c" / "summary.json").read_text())
+            self.assertIs(sum_ov.get("override_stop"), True)
+
+            # 5c. r1 failed + r1b interrupted (exit 130) -> NOT 2 consecutive failed rounds (no STOP)
+            self._seed_round_state(
+                reports, "iss_ri", wt, base_tree, base_tree,
+                [
+                    {"round": "iss_ri-r1", "number": 1, "attempt": 1, "status": "failed", "failed_step": "verify", "new_tree": None},
+                ],
+                last_round_number=0,
+            )
+            args_ri = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "iss_ri", "--brief", str(brief), "--reports", str(reports)])
+            out_ri1 = io.StringIO()
+            with (
+                patch.object(cli, "_verify_slot_before_run", side_effect=KeyboardInterrupt),
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stdout(out_ri1),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_ri1 = cli._cmd_round(args_ri, cfg)
+            self.assertEqual(rc_ri1, 130)
+            self.assertNotIn("STOP:", out_ri1.getvalue())
+
+            out_ri2 = io.StringIO()
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=False) as mock_v_ri,
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stdout(out_ri2),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_ri2 = cli._cmd_round(args_ri, cfg)
+            # r1 failed + r1b interrupted alone did NOT stop at pre-launch (verify ran, r1c created);
+            # r1c failing then triggers STOP (r1 failed + r1c failed)
+            mock_v_ri.assert_called_once()
+            self.assertTrue((reports / "iss_ri" / "iss_ri-r1c").exists())
+            self.assertEqual(rc_ri2, 3)
+            self.assertIn("STOP: 2 consecutive failed rounds", out_ri2.getvalue())
+
+            # 5d. r1 failed + r1b interrupted + r1c failed -> STOP (post-failure and pre-launch)
+            self._seed_round_state(
+                reports, "iss_ri2", wt, base_tree, base_tree,
+                [
+                    {"round": "iss_ri2-r1", "number": 1, "attempt": 1, "status": "failed", "failed_step": "verify", "new_tree": None},
+                    {"round": "iss_ri2-r1b", "number": 1, "attempt": 2, "status": "failed", "failed_step": "verify", "new_tree": None, "interrupted": True},
+                ],
+                last_round_number=0,
+            )
+            args_ri2 = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "iss_ri2", "--brief", str(brief), "--reports", str(reports)])
+            out_ri2_post = io.StringIO()
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=False),
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stdout(out_ri2_post),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_ri2_post = cli._cmd_round(args_ri2, cfg)
+            self.assertEqual(rc_ri2_post, 3)
+            self.assertIn("STOP: 2 consecutive failed rounds", out_ri2_post.getvalue())
+
+            out_ri2_pre = io.StringIO()
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=False) as mock_v_ri2,
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stdout(out_ri2_pre),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_ri2_pre = cli._cmd_round(args_ri2, cfg)
+            self.assertEqual(rc_ri2_pre, 3)
+            self.assertIn("STOP: 2 consecutive failed rounds", out_ri2_pre.getvalue())
+            mock_v_ri2.assert_not_called()
+
+            # 5e. r1 failed + r1b failed + round --override-stop interrupted -> rc 130, no STOP
+            args_ri2_ov = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "iss_ri2", "--brief", str(brief), "--reports", str(reports), "--override-stop"])
+            out_ri2_ov = io.StringIO()
+            with (
+                patch.object(cli, "_verify_slot_before_run", side_effect=KeyboardInterrupt),
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stdout(out_ri2_ov),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_ri2_ov = cli._cmd_round(args_ri2_ov, cfg)
+            self.assertEqual(rc_ri2_ov, 130)
+            self.assertNotIn("STOP:", out_ri2_ov.getvalue())
+
+    def test_ac5_review_final(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, wt = self._setup_issue_env(root)
+            reports = root / "reports"
+            ctx = root / "context.md"
+            ctx.write_text("ctx\n", encoding="utf-8")
+
+            base_tree = self._snapshot(wt)
+            (wt / "hello.txt").write_text("world\n", encoding="utf-8")
+            r1_tree = self._snapshot(wt)
+
+            # 1. Unreviewed passed round -> refused (step=setup, exit 2)
+            issue_dir = self._seed_round_state(
+                reports, "issfin", wt, base_tree, base_tree,
+                [{"round": "issfin-r1", "number": 1, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": r1_tree}],
+            )
+            args_fin = cli.parse_cli_args([
+                "review", "--final", "--issue", "issfin", "--worktree", str(wt),
+                "--reports", str(reports), "--context", str(ctx),
+            ])
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(cli._cmd_review(args_fin, cfg), 2)
+            self.assertIn("step=setup", err.getvalue())
+
+            # 2. prev_tree == base_tree -> refused (step=setup, exit 2)
+            self._seed_round_state(
+                reports, "issfin_z", wt, base_tree, base_tree,
+                [{"round": "issfin_z-r1", "number": 1, "attempt": 1, "status": "passed", "failed_step": None, "new_tree": base_tree}],
+            )
+            args_fin_z = cli.parse_cli_args([
+                "review", "--final", "--issue", "issfin_z", "--worktree", str(wt),
+                "--reports", str(reports), "--context", str(ctx),
+            ])
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stderr(io.StringIO()) as err_z,
+            ):
+                self.assertEqual(cli._cmd_review(args_fin_z, cfg), 2)
+            self.assertIn("step=setup", err_z.getvalue())
+
+            # Mark r1 reviewed -> now final runs and diffs base_tree..r1_tree
+            state = json.loads((issue_dir / "state.json").read_text())
+            state["prev_tree"] = r1_tree
+            state["rounds"][0]["review"] = {"verdict": "PASS", "blocker": 0, "major": 0, "minor": 0}
+            (issue_dir / "state.json").write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+            # 2b. --final git diff failure -> step=setup, exit 2, no final-<n> dir created, state unchanged (m3)
+            def fail_git_diff(cmd, **kwargs):
+                if cmd and cmd[0] == "git" and "diff" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"diff boom")
+                self.fail(f"Unexpected subprocess.run call: {cmd!r}")
+
+            with (
+                patch.object(cli.subprocess, "run", side_effect=fail_git_diff),
+                patch.object(cli.subprocess, "Popen", side_effect=self._sentinel_popen()),
+                redirect_stderr(io.StringIO()) as err_diff,
+            ):
+                self.assertEqual(cli._cmd_review(args_fin, cfg), 2)
+            self.assertIn("step=setup", err_diff.getvalue())
+            self.assertFalse((issue_dir / "final-1").exists())
+            self.assertNotIn("finals", json.loads((issue_dir / "state.json").read_text()))
+
+            # 3. --final reviewer tool error -> step=review, exit 2, state["finals"] unchanged
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(lambda c, k, t, to: (1, "err", "boom"))),
+                redirect_stderr(io.StringIO()) as err_tool,
+            ):
+                self.assertEqual(cli._cmd_review(args_fin, cfg), 2)
+            self.assertIn("step=review", err_tool.getvalue())
+            self.assertNotIn("finals", json.loads((issue_dir / "state.json").read_text()))
+
+            # 4. --final FAIL -> exit 1, prev_tree unchanged, not counted in stop rules
+            seen_git: list[list[str]] = []
+            seen_prompt: list[str] = []
+
+            def fake_final_fail(cmd, kwargs, timeout, timed_out):
+                seen_prompt.append(cmd[-1])
+                return 0, json.dumps({"result": "VERDICT: FAIL\nCOUNTS: blocker=1 major=0 minor=0\n", "total_cost_usd": 0.5}), ""
+
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run(seen_git)),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(fake_final_fail)),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = cli._cmd_review(args_fin, cfg)
+            self.assertEqual(rc, 1)
+            self.assertIn(
+                ["git", "-C", str(wt.resolve()), "diff", "--no-ext-diff", "--no-textconv", "--binary", base_tree, r1_tree],
+                seen_git,
+            )
+            new_state = json.loads((issue_dir / "state.json").read_text())
+            fin_name = new_state["finals"][0]["final"]
+            fin_dir = issue_dir / fin_name
+            self.assertTrue((fin_dir / "diff.patch").is_file())
+            self.assertIn("+world", (fin_dir / "diff.patch").read_text(encoding="utf-8"))
+            self.assertTrue((fin_dir / "review.json").is_file())
+            self.assertTrue((fin_dir / "verdict.md").is_file())
+            self.assertTrue((fin_dir / "review-usage.json").is_file())
+            self.assertIn(str(fin_dir / "diff.patch"), seen_prompt[0])
+            self.assertIn("no findings are frozen", seen_prompt[0].lower())
+            self.assertIn(
+                "PASS if and only if blocker=0 and major=0; FAIL requires blocker+major>0",
+                seen_prompt[0],
+            )
+            self.assertEqual(new_state["prev_tree"], r1_tree)
+            self.assertEqual(len(new_state["finals"]), 1)
+            self.assertEqual(new_state["finals"][0]["verdict"], "FAIL")
+            self.assertIsNone(cli._compute_review_stop_reason(new_state["rounds"]))
+
+            # 5. --final PASS -> exit 0
+            with (
+                patch.object(cli.subprocess, "run", side_effect=self._sentinel_run()),
+                patch.object(cli.subprocess, "Popen", side_effect=self._mock_reviewer_popen(lambda c, k, t, to: (0, json.dumps({"result": "VERDICT: PASS\nCOUNTS: blocker=0 major=0 minor=0\n"}), ""))),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_fin_pass = cli._cmd_review(args_fin, cfg)
+            self.assertEqual(rc_fin_pass, 0)
+            pass_state = json.loads((issue_dir / "state.json").read_text())
+            self.assertEqual(len(pass_state["finals"]), 2)
+            self.assertEqual(pass_state["finals"][1]["verdict"], "PASS")
+
+    def test_ac6_release_command_and_step_failures(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, wt = self._setup_issue_env(root)
+            args = cli.parse_cli_args(["release", "a1", "--expect-worktree", str(wt)])
+
+            # 1. sync fails -> stops at step=sync, unassign not called
+            err1 = io.StringIO()
+            with (
+                patch.object(cli, "_cmd_sync_llmtop", return_value=1),
+                patch.object(cli, "_cmd_unassign") as mock_unassign,
+                redirect_stderr(err1),
+            ):
+                rc1 = cli._cmd_release(args, cfg)
+            self.assertNotEqual(rc1, 0)
+            self.assertIn("Release failed: step=sync", err1.getvalue())
+            self.assertIn("agy-fleet unassign a1 --expect-worktree", err1.getvalue())
+            mock_unassign.assert_not_called()
+
+            # 2. sync passes, unassign raises SystemExit -> step=unassign
+            err2 = io.StringIO()
+            with (
+                patch.object(cli, "_cmd_sync_llmtop", return_value=0),
+                patch.object(cli, "_cmd_unassign", side_effect=SystemExit("worktree mismatch")),
+                redirect_stderr(err2),
+            ):
+                rc2 = cli._cmd_release(args, cfg)
+            self.assertNotEqual(rc2, 0)
+            self.assertIn("Release failed: step=unassign", err2.getvalue())
+
+            # 3. Both succeed -> returns 0
+            with (
+                patch.object(cli, "_cmd_sync_llmtop", return_value=0),
+                patch.object(cli, "_cmd_unassign", return_value=0) as mock_unassign_ok,
+            ):
+                rc3 = cli._cmd_release(args, cfg)
+            self.assertEqual(rc3, 0)
+            self.assertEqual(mock_unassign_ok.call_args[0][0].slot, "a1")
+            self.assertEqual(mock_unassign_ok.call_args[0][0].expect_worktree, str(wt))
 
 
 if __name__ == "__main__":

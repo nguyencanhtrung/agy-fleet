@@ -2797,7 +2797,7 @@ class TestRoundCommand(unittest.TestCase):
             ):
                 # Round 1
                 args1 = cli.parse_cli_args([
-                    "round", "a1", "--issue", "iss8", "--brief", str(brief),
+                    "round", "a1", "--worktree", str(wt), "--issue", "iss8", "--brief", str(brief),
                     "--reports", str(reports), "--", "--model", "m1",
                 ])
                 rc1 = cli._cmd_round(args1, cfg)
@@ -2827,7 +2827,7 @@ class TestRoundCommand(unittest.TestCase):
 
                 # Mark r1 reviewed -> moves prev_tree
                 args_rev = cli.parse_cli_args([
-                    "round", "a1", "--issue", "iss8", "--reports", str(reports),
+                    "round", "a1", "--worktree", str(wt), "--issue", "iss8", "--reports", str(reports),
                     "--mark-reviewed", "iss8-r1",
                 ])
                 self.assertEqual(cli._cmd_round(args_rev, cfg), 0)
@@ -2837,7 +2837,7 @@ class TestRoundCommand(unittest.TestCase):
                 # Round 2 fails -> does not consume N, does not move prev_tree
                 round_behavior["mode"] = "fail_r2"
                 args2 = cli.parse_cli_args([
-                    "round", "a1", "--issue", "iss8", "--brief", str(brief),
+                    "round", "a1", "--worktree", str(wt), "--issue", "iss8", "--brief", str(brief),
                     "--reports", str(reports),
                 ])
                 err2 = io.StringIO()
@@ -2853,7 +2853,7 @@ class TestRoundCommand(unittest.TestCase):
                 # Retry as iss8-r2b -> continues conversation, diffs against r1 new_tree
                 round_behavior["mode"] = "edit_r2b"
                 args2b = cli.parse_cli_args([
-                    "round", "a1", "--issue", "iss8", "--brief", str(brief),
+                    "round", "a1", "--worktree", str(wt), "--issue", "iss8", "--brief", str(brief),
                     "--reports", str(reports),
                 ])
                 rc2b = cli._cmd_round(args2b, cfg)
@@ -2868,7 +2868,7 @@ class TestRoundCommand(unittest.TestCase):
                 # Round 3 with --fresh -> does NOT pass --conversation
                 round_behavior["mode"] = "edit_r3"
                 args3 = cli.parse_cli_args([
-                    "round", "a1", "--issue", "iss8", "--brief", str(brief),
+                    "round", "a1", "--worktree", str(wt), "--issue", "iss8", "--brief", str(brief),
                     "--reports", str(reports), "--fresh",
                 ])
                 rc3 = cli._cmd_round(args3, cfg)
@@ -2882,13 +2882,13 @@ class TestRoundCommand(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            cfg, _ = self._setup_slot(root)
+            cfg, wt = self._setup_slot(root)
             reports = root / "reports"
             brief = root / "brief.md"
             brief.write_text("Do work\n", encoding="utf-8")
 
             # 1. Verify failure stops at verify
-            args = cli.parse_cli_args(["round", "a1", "--issue", "issf", "--brief", str(brief), "--reports", str(reports)])
+            args = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issf", "--brief", str(brief), "--reports", str(reports)])
             err = io.StringIO()
             with (
                 patch.object(cli, "_verify_slot_before_run", return_value=False),
@@ -2992,13 +2992,13 @@ class TestRoundCommand(unittest.TestCase):
             brief.write_text("Brief\n", encoding="utf-8")
 
             # Inside worktree refused
-            args_wt = cli.parse_cli_args(["round", "a1", "--issue", "issg", "--brief", str(brief), "--reports", str(wt / "rep")])
+            args_wt = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issg", "--brief", str(brief), "--reports", str(wt / "rep")])
             with redirect_stderr(io.StringIO()):
                 self.assertNotEqual(cli._cmd_round(args_wt, cfg), 0)
 
             # Inside slot outbox refused
             outbox = cli.fleet_state_dir(cfg) / "slots" / "a1" / "outbox"
-            args_ob = cli.parse_cli_args(["round", "a1", "--issue", "issg", "--brief", str(brief), "--reports", str(outbox / "rep")])
+            args_ob = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issg", "--brief", str(brief), "--reports", str(outbox / "rep")])
             with redirect_stderr(io.StringIO()):
                 self.assertNotEqual(cli._cmd_round(args_ob, cfg), 0)
 
@@ -3007,18 +3007,18 @@ class TestRoundCommand(unittest.TestCase):
             real_rep.mkdir()
             sym_rep = root / "sym_rep"
             sym_rep.symlink_to(real_rep)
-            args_sym = cli.parse_cli_args(["round", "a1", "--issue", "issg", "--brief", str(brief), "--reports", str(sym_rep)])
+            args_sym = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issg", "--brief", str(brief), "--reports", str(sym_rep)])
             with redirect_stderr(io.StringIO()):
                 self.assertNotEqual(cli._cmd_round(args_sym, cfg), 0)
 
             # Mark reviewed refuses missing or failed round
-            args_mr = cli.parse_cli_args(["round", "a1", "--issue", "issg", "--reports", str(real_rep), "--mark-reviewed", "issg-r1"])
+            args_mr = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issg", "--reports", str(real_rep), "--mark-reviewed", "issg-r1"])
             with redirect_stderr(io.StringIO()):
                 self.assertNotEqual(cli._cmd_round(args_mr, cfg), 0)
 
             # Inside slot inbox refused
             inbox = cli.fleet_state_dir(cfg) / "slots" / "a1" / "inbox"
-            args_ib = cli.parse_cli_args(["round", "a1", "--issue", "issg", "--brief", str(brief), "--reports", str(inbox / "rep")])
+            args_ib = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issg", "--brief", str(brief), "--reports", str(inbox / "rep")])
             with redirect_stderr(io.StringIO()):
                 self.assertNotEqual(cli._cmd_round(args_ib, cfg), 0)
 
@@ -3027,14 +3027,14 @@ class TestRoundCommand(unittest.TestCase):
             target_dir = root / "target_dir"
             target_dir.mkdir()
             issue_dir.symlink_to(target_dir)
-            args_sym_iss = cli.parse_cli_args(["round", "a1", "--issue", "iss_sym", "--brief", str(brief), "--reports", str(real_rep)])
+            args_sym_iss = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "iss_sym", "--brief", str(brief), "--reports", str(real_rep)])
             with redirect_stderr(io.StringIO()):
                 self.assertNotEqual(cli._cmd_round(args_sym_iss, cfg), 0)
 
             iss_state_sym = real_rep / "iss_st"
             iss_state_sym.mkdir()
             (iss_state_sym / "state.json").symlink_to(root / "nonexistent")
-            args_sym_st = cli.parse_cli_args(["round", "a1", "--issue", "iss_st", "--brief", str(brief), "--reports", str(real_rep)])
+            args_sym_st = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "iss_st", "--brief", str(brief), "--reports", str(real_rep)])
             with redirect_stderr(io.StringIO()):
                 self.assertNotEqual(cli._cmd_round(args_sym_st, cfg), 0)
 
@@ -3074,7 +3074,7 @@ class TestRoundCommand(unittest.TestCase):
                     )
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-            args = cli.parse_cli_args(["round", "a1", "--issue", "isse", "--brief", str(brief), "--reports", str(reports)])
+            args = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "isse", "--brief", str(brief), "--reports", str(reports)])
             err1 = io.StringIO()
             with (
                 patch.object(cli, "_verify_slot_before_run", return_value=True),
@@ -3089,7 +3089,7 @@ class TestRoundCommand(unittest.TestCase):
             self.assertEqual((reports / "isse" / "isse-r1" / "response.md").read_text(encoding="utf-8"), "bad\n")
 
             # Mark reviewed refuses failed round isse-r1
-            args_mr_fail = cli.parse_cli_args(["round", "a1", "--issue", "isse", "--reports", str(reports), "--mark-reviewed", "isse-r1"])
+            args_mr_fail = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "isse", "--reports", str(reports), "--mark-reviewed", "isse-r1"])
             with redirect_stderr(io.StringIO()):
                 self.assertNotEqual(cli._cmd_round(args_mr_fail, cfg), 0)
 
@@ -3176,13 +3176,13 @@ class TestRoundCommand(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            cfg, _ = self._setup_slot(root)
+            cfg, wt = self._setup_slot(root)
             reports = root / "reports"
             brief = root / "brief.md"
             brief.write_text("Brief\n", encoding="utf-8")
 
             # 1. KeyboardInterrupt during verify -> records step=verify interrupted, exit 130
-            args = cli.parse_cli_args(["round", "a1", "--issue", "issint", "--brief", str(brief), "--reports", str(reports)])
+            args = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issint", "--brief", str(brief), "--reports", str(reports)])
             err1 = io.StringIO()
             with (
                 patch.object(cli, "_verify_slot_before_run", side_effect=KeyboardInterrupt),
@@ -3249,7 +3249,7 @@ class TestRoundCommand(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            cfg, _ = self._setup_slot(root)
+            cfg, wt = self._setup_slot(root)
             reports = root / "reports"
             brief = root / "brief.md"
             brief.write_text("Brief\n", encoding="utf-8")
@@ -3260,14 +3260,14 @@ class TestRoundCommand(unittest.TestCase):
             fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                args = cli.parse_cli_args(["round", "a1", "--issue", "issf2", "--brief", str(brief), "--reports", str(reports)])
+                args = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issf2", "--brief", str(brief), "--reports", str(reports)])
                 err1 = io.StringIO()
                 with redirect_stderr(err1):
                     rc1 = cli._cmd_round(args, cfg)
                 self.assertNotEqual(rc1, 0)
                 self.assertIn("already held", err1.getvalue().lower())
 
-                args_mr = cli.parse_cli_args(["round", "a1", "--issue", "issf2", "--reports", str(reports), "--mark-reviewed", "issf2-r1"])
+                args_mr = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issf2", "--reports", str(reports), "--mark-reviewed", "issf2-r1"])
                 err2 = io.StringIO()
                 with redirect_stderr(err2):
                     rc2 = cli._cmd_round(args_mr, cfg)
@@ -3283,7 +3283,7 @@ class TestRoundCommand(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            cfg, _ = self._setup_slot(root)
+            cfg, wt = self._setup_slot(root)
             reports = root / "reports"
             brief = root / "brief.md"
             brief.write_text("Brief\n", encoding="utf-8")
@@ -3291,7 +3291,7 @@ class TestRoundCommand(unittest.TestCase):
             # M8: unknown option without -- is an error
             with redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as ctx:
-                    cli.parse_cli_args(["round", "a1", "--issue", "issm1", "--brief", str(brief), "--reports", str(reports), "--continuelast"])
+                    cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issm1", "--brief", str(brief), "--reports", str(reports), "--continuelast"])
                 self.assertEqual(ctx.exception.code, 2)
 
             # M1: poison slot's shared outbox/conversation; round 2 must use state's conversation_id, not outbox/conversation
@@ -3325,7 +3325,7 @@ class TestRoundCommand(unittest.TestCase):
                     )
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-            args = cli.parse_cli_args(["round", "a1", "--issue", "issm1", "--brief", str(brief), "--reports", str(reports)])
+            args = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issm1", "--brief", str(brief), "--reports", str(reports)])
             with (
                 patch.object(cli, "_verify_slot_before_run", return_value=True),
                 patch.object(cli, "_run", side_effect=idle_run),
@@ -3360,7 +3360,7 @@ class TestRoundCommand(unittest.TestCase):
                 (main_repo / "rep", "checkout"),
             ]
             for path, _label in forbidden:
-                args = cli.parse_cli_args(["round", "a1", "--issue", "issm2", "--brief", str(brief), "--reports", str(path)])
+                args = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issm2", "--brief", str(brief), "--reports", str(path)])
                 err = io.StringIO()
                 with redirect_stderr(err):
                     rc = cli._cmd_round(args, cfg)
@@ -3380,26 +3380,18 @@ class TestRoundCommand(unittest.TestCase):
             brief = root / "brief.md"
             brief.write_text("Brief\n", encoding="utf-8")
 
-            # M7: base_snapshot fail when slot has no worktree assigned
-            cfg_nowt_path = root / "fleet_nowt.toml"
-            cfg_nowt_path.write_text(
-                f'[defaults]\nstate_dir = "{root / "state"}"\n'
-                f'agy_binary = "{root / "agy"}"\n'
-                f'llmyard_home = "{root / "llmyard-home"}"\n\n'
-                f'[slots.a1]\n',
-                encoding="utf-8",
-            )
-            cfg_nowt = load_config(cfg_nowt_path)
-            args_nowt = cli.parse_cli_args(["round", "a1", "--issue", "issnowt", "--brief", str(brief), "--reports", str(reports)])
-            err_nowt = io.StringIO()
+            # M7: base_snapshot fail on git error
+            args_bs_err = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issbserr", "--brief", str(brief), "--reports", str(reports)])
+            err_bs = io.StringIO()
             with (
                 patch.object(cli, "_verify_slot_before_run", return_value=True),
                 patch.object(cli, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")),
-                redirect_stderr(err_nowt),
+                patch.object(cli, "_snapshot_worktree_tree", side_effect=ValueError("git read-tree boom")),
+                redirect_stderr(err_bs),
             ):
-                rc_nowt = cli._cmd_round(args_nowt, cfg_nowt)
-            self.assertNotEqual(rc_nowt, 0)
-            self.assertIn("step=base_snapshot", err_nowt.getvalue().strip().splitlines()[-1])
+                rc_bs = cli._cmd_round(args_bs_err, cfg)
+            self.assertNotEqual(rc_bs, 0)
+            self.assertIn("step=base_snapshot", err_bs.getvalue().strip().splitlines()[-1])
 
             # M3 (re.escape, --, no sleep), M4 (binary/non-utf8 diff), M5 (usage timeout), M7 (real index hash)
             real_popen = subprocess.Popen
@@ -3444,7 +3436,7 @@ class TestRoundCommand(unittest.TestCase):
                     return real_popen(cmd, **kwargs)
                 return NonUtf8EditAgyPopen(cmd, **kwargs)
 
-            args = cli.parse_cli_args(["round", "a1", "--issue", "issm3", "--brief", str(brief), "--reports", str(reports)])
+            args = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issm3", "--brief", str(brief), "--reports", str(reports)])
             with (
                 patch.object(cli, "_verify_slot_before_run", return_value=True),
                 patch.object(cli, "_run", side_effect=m3_m5_run),
@@ -3486,12 +3478,12 @@ class TestRoundCommand(unittest.TestCase):
             ):
                 self.assertEqual(cli._cmd_round(args, cfg), 0)
 
-            args_mr2 = cli.parse_cli_args(["round", "a1", "--issue", "issm3", "--reports", str(reports), "--mark-reviewed", "issm3-r2"])
+            args_mr2 = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issm3", "--reports", str(reports), "--mark-reviewed", "issm3-r2"])
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(cli._cmd_round(args_mr2, cfg), 0)
 
             # Moving prev backwards to issm3-r1 must be refused
-            args_mr1 = cli.parse_cli_args(["round", "a1", "--issue", "issm3", "--reports", str(reports), "--mark-reviewed", "issm3-r1"])
+            args_mr1 = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "issm3", "--reports", str(reports), "--mark-reviewed", "issm3-r1"])
             err_back = io.StringIO()
             with redirect_stderr(err_back):
                 rc_back = cli._cmd_round(args_mr1, cfg)
@@ -3504,12 +3496,12 @@ class TestRoundCommand(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            cfg, _ = self._setup_slot(root)
+            cfg, wt = self._setup_slot(root)
             brief = root / "brief.md"
             brief.write_text("Brief\n", encoding="utf-8")
 
             # O4: <reports>/<issue> resolving to worktree (reports=root, issue=wt-a1) must be refused
-            args_o4 = cli.parse_cli_args(["round", "a1", "--issue", "wt-a1", "--brief", str(brief), "--reports", str(root)])
+            args_o4 = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "wt-a1", "--brief", str(brief), "--reports", str(root)])
             err_o4 = io.StringIO()
             with redirect_stderr(err_o4):
                 rc_o4 = cli._cmd_round(args_o4, cfg)
@@ -3546,7 +3538,7 @@ class TestRoundCommand(unittest.TestCase):
                     )
                 return subprocess.CompletedProcess(cmd, 0, "", "")
 
-            args_r1 = cli.parse_cli_args(["round", "a1", "--issue", "isso1", "--brief", str(brief), "--reports", str(reports)])
+            args_r1 = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "isso1", "--brief", str(brief), "--reports", str(reports)])
             with (
                 patch.object(cli, "_verify_slot_before_run", return_value=True),
                 patch.object(cli, "_run", side_effect=idle_run),
@@ -3574,7 +3566,7 @@ class TestRoundCommand(unittest.TestCase):
             self.assertIn("--fresh", err_r2.getvalue())
 
             # Round 2 retry with --fresh succeeds
-            args_fresh = cli.parse_cli_args(["round", "a1", "--issue", "isso1", "--brief", str(brief), "--reports", str(reports), "--fresh"])
+            args_fresh = cli.parse_cli_args(["round", "a1", "--worktree", str(wt), "--issue", "isso1", "--brief", str(brief), "--reports", str(reports), "--fresh"])
             with (
                 patch.object(cli, "_verify_slot_before_run", return_value=True),
                 patch.object(cli, "_run", side_effect=idle_run),
@@ -3583,6 +3575,226 @@ class TestRoundCommand(unittest.TestCase):
             ):
                 rc2_fresh = cli._cmd_round(args_fresh, cfg)
             self.assertEqual(rc2_fresh, 0)
+
+    def test_round_r4_failed_headless_and_result_check_run_idle_cleanup(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, wt = self._setup_slot(root)
+            reports = root / "reports"
+            brief = root / "brief.md"
+            brief.write_text("Brief\n", encoding="utf-8")
+            state_dir = cli.fleet_state_dir(cfg)
+
+            run_cmds: list[list[str]] = []
+            top_n = {"n": 0}
+
+            def cleanup_run(cmd, *, capture=False, check=True, timeout=None):
+                run_cmds.append(list(cmd))
+                if "usage" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="tokens: 50\n", stderr="")
+                if "top" in cmd:
+                    top_n["n"] += 1
+                    if top_n["n"] % 2 == 1:
+                        return subprocess.CompletedProcess(
+                            cmd, 0,
+                            stdout="UID PID PPID C STIME TTY TIME CMD\ndev 1 0 0 00:00 ? 00:00:00 sleep infinity\ndev 42 1 0 00:00 ? 00:00:01 rogue\n",
+                            stderr="",
+                        )
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        stdout="UID PID PPID C STIME TTY TIME CMD\ndev 1 0 0 00:00 ? 00:00:00 sleep infinity\n",
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            # 1. Timeout in headless_run still runs usage_after + idle_check
+            args = cli.parse_cli_args([
+                "round", "a1", "--worktree", str(wt), "--issue", "issr4a",
+                "--brief", str(brief), "--reports", str(reports),
+            ])
+            err1 = io.StringIO()
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli, "_run", side_effect=cleanup_run),
+                patch.object(cli, "_run_headless", return_value=124),
+                redirect_stderr(err1),
+            ):
+                rc1 = cli._cmd_round(args, cfg)
+            self.assertEqual(rc1, 124)
+            self.assertIn("step=headless_run", err1.getvalue().strip().splitlines()[-1])
+            self.assertTrue(any(c[-6:] == ["pkill", "-u", "dev", "-x", "--", "rogue"] for c in run_cmds))
+            sum1 = json.loads((reports / "issr4a" / "issr4a-r1" / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(sum1["failed_step"], "headless_run")
+            self.assertEqual(sum1["usage_after"], "tokens: 50\n")
+            step_names1 = [s["name"] for s in sum1["steps"]]
+            self.assertIn("usage_after", step_names1)
+            self.assertIn("idle_check", step_names1)
+
+            # 2. result_check failure still runs usage_after + idle_check
+            run_cmds.clear()
+
+            def fake_headless_err_status(h_args, _cfg, _agy_args):
+                outbox_round = state_dir / "slots" / h_args.slot / "outbox" / h_args.round
+                outbox_round.mkdir(parents=True, exist_ok=True)
+                (outbox_round / "result.json").write_text(
+                    json.dumps({
+                        "slot": h_args.slot,
+                        "round": h_args.round,
+                        "conversation_id": "conv-r4",
+                        "exit_code": 0,
+                        "status": "ERROR",
+                        "response": "err\n",
+                    }),
+                    encoding="utf-8",
+                )
+                return 0
+
+            args_rc = cli.parse_cli_args([
+                "round", "a1", "--worktree", str(wt), "--issue", "issr4b",
+                "--brief", str(brief), "--reports", str(reports),
+            ])
+            err2 = io.StringIO()
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli, "_run", side_effect=cleanup_run),
+                patch.object(cli, "_run_headless", side_effect=fake_headless_err_status),
+                redirect_stderr(err2),
+            ):
+                rc2 = cli._cmd_round(args_rc, cfg)
+            self.assertNotEqual(rc2, 0)
+            self.assertIn("step=result_check", err2.getvalue().strip().splitlines()[-1])
+            self.assertTrue(any(c[-6:] == ["pkill", "-u", "dev", "-x", "--", "rogue"] for c in run_cmds))
+            sum2 = json.loads((reports / "issr4b" / "issr4b-r1" / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(sum2["failed_step"], "result_check")
+            self.assertEqual(sum2["usage_after"], "tokens: 50\n")
+            self.assertIn("idle_check", [s["name"] for s in sum2["steps"]])
+
+    def test_round_r4_worktree_mismatch_and_slot_reassignment_refused(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, wt = self._setup_slot(root)
+            wt_other = root / "wt-other"
+            subprocess.run(
+                ["git", "worktree", "add", "-q", "-b", "feat/other", str(wt_other)],
+                cwd=root / "repo",
+                check=True,
+            )
+            reports = root / "reports"
+            brief = root / "brief.md"
+            brief.write_text("Brief\n", encoding="utf-8")
+
+            real_popen = subprocess.Popen
+
+            class OkAgyPopen:
+                def __init__(self, cmd, **kwargs):
+                    self.stdout = iter(TestRoundCommand._stream_lines(self, conv_id="conv-wt"))
+                    self.returncode = 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def ok_popen(cmd, **kwargs):
+                if cmd and cmd[0] == "git":
+                    return real_popen(cmd, **kwargs)
+                return OkAgyPopen(cmd, **kwargs)
+
+            def idle_run(cmd, *, capture=False, check=True, timeout=None):
+                if "top" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        stdout="UID PID PPID C STIME TTY TIME CMD\ndev 1 0 0 00:00 ? 00:00:00 sleep infinity\n",
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            # Round 1 succeeds and records worktree in state.json
+            args1 = cli.parse_cli_args([
+                "round", "a1", "--worktree", str(wt), "--issue", "isswt",
+                "--brief", str(brief), "--reports", str(reports),
+            ])
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                patch.object(cli, "_run", side_effect=idle_run),
+                patch.object(cli.subprocess, "Popen", side_effect=ok_popen),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(cli._cmd_round(args1, cfg), 0)
+            st = json.loads((reports / "isswt" / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["worktree"], str(wt.resolve()))
+
+            # Mismatched --worktree on round 2 -> refused with step=verify
+            args_bad_wt = cli.parse_cli_args([
+                "round", "a1", "--worktree", str(wt_other), "--issue", "isswt",
+                "--brief", str(brief), "--reports", str(reports),
+            ])
+            err_bad_wt = io.StringIO()
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                redirect_stderr(err_bad_wt),
+            ):
+                self.assertNotEqual(cli._cmd_round(args_bad_wt, cfg), 0)
+            self.assertIn("step=verify", err_bad_wt.getvalue().strip().splitlines()[-1])
+
+            # Mismatched --worktree on --mark-reviewed -> refused with step=verify
+            args_mr_bad = cli.parse_cli_args([
+                "round", "a1", "--worktree", str(wt_other), "--issue", "isswt",
+                "--reports", str(reports), "--mark-reviewed", "isswt-r1",
+            ])
+            err_mr_bad = io.StringIO()
+            with redirect_stderr(err_mr_bad):
+                self.assertNotEqual(cli._cmd_round(args_mr_bad, cfg), 0)
+            self.assertIn("step=verify", err_mr_bad.getvalue().strip().splitlines()[-1])
+
+            # Slot reassigned between rounds -> refused with step=verify
+            cfg.slots["a1"].worktree = str(wt_other.resolve())
+            err_reassigned = io.StringIO()
+            with (
+                patch.object(cli, "_verify_slot_before_run", return_value=True),
+                redirect_stderr(err_reassigned),
+            ):
+                self.assertNotEqual(cli._cmd_round(args1, cfg), 0)
+            self.assertIn("step=verify", err_reassigned.getvalue().strip().splitlines()[-1])
+
+    def test_round_r4_setup_errors_print_step_setup(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, wt = self._setup_slot(root)
+            brief = root / "brief.md"
+            brief.write_text("Brief\n", encoding="utf-8")
+
+            # Reports inside worktree -> step=setup, no round dir created
+            args_bad_rep = cli.parse_cli_args([
+                "round", "a1", "--worktree", str(wt), "--issue", "issset",
+                "--brief", str(brief), "--reports", str(wt / "rep"),
+            ])
+            err1 = io.StringIO()
+            with redirect_stderr(err1):
+                rc1 = cli._cmd_round(args_bad_rep, cfg)
+            self.assertNotEqual(rc1, 0)
+            self.assertIn("step=setup", err1.getvalue().strip().splitlines()[-1])
+            self.assertFalse((wt / "rep").exists())
+
+            # Missing --brief -> step=setup, no round dir created
+            reports = root / "reports"
+            args_no_brief = cli.parse_cli_args([
+                "round", "a1", "--worktree", str(wt), "--issue", "issset",
+                "--reports", str(reports),
+            ])
+            err2 = io.StringIO()
+            with redirect_stderr(err2):
+                rc2 = cli._cmd_round(args_no_brief, cfg)
+            self.assertNotEqual(rc2, 0)
+            self.assertIn("step=setup", err2.getvalue().strip().splitlines()[-1])
+            self.assertFalse((reports / "issset" / "issset-r1").exists())
 
 
 if __name__ == "__main__":

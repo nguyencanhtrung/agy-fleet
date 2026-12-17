@@ -895,7 +895,11 @@ def _extract_conversation_id(event_obj: dict[str, object]) -> str | None:
     return None
 
 
-def _verify_slot_before_run(cfg: FleetConfig, slot: str) -> bool:
+def _verify_slot_before_run(
+    cfg: FleetConfig,
+    slot: str,
+    expected_worktree: str | None = None,
+) -> bool:
     """Run the same checks as `agy-fleet verify` for the slot's assigned worktree."""
     assigned_wt = cfg.slots[slot].worktree
     if not assigned_wt:
@@ -904,8 +908,15 @@ def _verify_slot_before_run(cfg: FleetConfig, slot: str) -> bool:
             file=sys.stderr,
         )
         return False
+    if expected_worktree is not None:
+        if Path(assigned_wt).resolve() != Path(expected_worktree).resolve():
+            print(
+                f"Refusing to start run: slot {slot!r} worktree {assigned_wt!r} does not match {expected_worktree!r}.",
+                file=sys.stderr,
+            )
+            return False
     verify_rc = _cmd_verify(
-        argparse.Namespace(slot=slot, worktree=assigned_wt, json=False),
+        argparse.Namespace(slot=slot, worktree=expected_worktree or assigned_wt, json=False),
         cfg,
     )
     if verify_rc != 0:
@@ -1312,6 +1323,7 @@ def _load_issue_state(
         return {
             "issue": issue_id,
             "slot": slot,
+            "worktree": None,
             "base_tree": None,
             "prev_tree": None,
             "last_round_number": 0,
@@ -1521,10 +1533,11 @@ def _cmd_round_mark_reviewed(
     cfg: FleetConfig,
     reports_dir: Path,
     issue_id: str,
+    expected_wt: str,
 ) -> int:
     if args.brief or args.fresh or args.agy_args:
         print(
-            "Error: --mark-reviewed cannot be combined with --brief, --fresh, or agy args.",
+            "Round mark-reviewed failed: step=setup (--mark-reviewed cannot be combined with --brief, --fresh, or agy args)",
             file=sys.stderr,
         )
         return 1
@@ -1539,6 +1552,21 @@ def _cmd_round_mark_reviewed(
                 args.slot,
                 require_exists=True,
             )
+            assigned_wt = cfg.slots[args.slot].worktree
+            if not assigned_wt or str(Path(assigned_wt).resolve()) != expected_wt:
+                print(
+                    f"Round mark-reviewed failed: step=verify (slot {args.slot!r} worktree {assigned_wt!r} != {expected_wt!r})",
+                    file=sys.stderr,
+                )
+                return 1
+            state_wt = state.get("worktree")
+            if state_wt is not None and state_wt != expected_wt:
+                print(
+                    f"Round mark-reviewed failed: step=verify (issue worktree {state_wt!r} != {expected_wt!r})",
+                    file=sys.stderr,
+                )
+                return 1
+
             summary_path = issue_dir / target_round / "summary.json"
             raw_summary = _safe_read_text_nofollow(
                 reports_dir,
@@ -1554,7 +1582,7 @@ def _cmd_round_mark_reviewed(
                 or summary.get("failed_step") is not None
             ):
                 print(
-                    f"Error: refusing --mark-reviewed for {target_round!r}: round did not pass all steps or round mismatch.",
+                    f"Round mark-reviewed failed: step=setup (round {target_round!r} did not pass all steps or round mismatch)",
                     file=sys.stderr,
                 )
                 return 1
@@ -1565,7 +1593,7 @@ def _cmd_round_mark_reviewed(
                 or not all(isinstance(s, dict) and s.get("passed") is True for s in steps)
             ):
                 print(
-                    f"Error: refusing --mark-reviewed for {target_round!r}: summary steps incomplete.",
+                    f"Round mark-reviewed failed: step=setup (summary steps incomplete for {target_round!r})",
                     file=sys.stderr,
                 )
                 return 1
@@ -1573,7 +1601,7 @@ def _cmd_round_mark_reviewed(
             new_tree = trees.get("new") if isinstance(trees, dict) else None
             if not isinstance(new_tree, str) or not re.fullmatch(r"^[0-9a-f]{40,64}$", new_tree):
                 print(
-                    f"Error: refusing --mark-reviewed for {target_round!r}: missing valid new tree id.",
+                    f"Round mark-reviewed failed: step=setup (missing valid new tree id for {target_round!r})",
                     file=sys.stderr,
                 )
                 return 1
@@ -1581,7 +1609,7 @@ def _cmd_round_mark_reviewed(
             rounds = state.get("rounds")
             if not isinstance(rounds, list):
                 print(
-                    f"Error: refusing --mark-reviewed for {target_round!r}: invalid state rounds.",
+                    f"Round mark-reviewed failed: step=setup (invalid state rounds for {target_round!r})",
                     file=sys.stderr,
                 )
                 return 1
@@ -1592,7 +1620,7 @@ def _cmd_round_mark_reviewed(
                     break
             if target_idx is None:
                 print(
-                    f"Error: refusing --mark-reviewed for {target_round!r}: passed round not found in state.json.",
+                    f"Round mark-reviewed failed: step=setup (passed round {target_round!r} not found in state.json)",
                     file=sys.stderr,
                 )
                 return 1
@@ -1605,7 +1633,7 @@ def _cmd_round_mark_reviewed(
                         prev_idx = idx
                 if prev_idx is not None and target_idx < prev_idx:
                     print(
-                        f"Error: refusing --mark-reviewed for {target_round!r}: target round is older than current prev_tree.",
+                        f"Round mark-reviewed failed: step=setup (target round {target_round!r} is older than current prev_tree)",
                         file=sys.stderr,
                     )
                     return 1
@@ -1617,7 +1645,7 @@ def _cmd_round_mark_reviewed(
                 json.dumps(state, indent=2) + "\n",
             )
     except (OSError, ValueError) as exc:
-        print(f"Error: cannot mark round reviewed: {exc}", file=sys.stderr)
+        print(f"Round mark-reviewed failed: step=setup ({exc})", file=sys.stderr)
         return 1
 
     print(f"Marked round {target_round!r} reviewed for issue {issue_id!r} (prev={new_tree}).")
@@ -1634,23 +1662,25 @@ def _safe_validate_conv_id(raw_cid: object) -> tuple[str | None, bool]:
 
 
 def _cmd_round(args: argparse.Namespace, cfg: FleetConfig) -> int:
+    def _setup_fail(msg: str) -> int:
+        print(f"Round setup failed: step=setup ({msg})", file=sys.stderr)
+        return 1
+
     _resolve_slots_arg(cfg, args.slot)
     try:
         issue_id = _validate_issue_id(args.issue)
+        expected_wt = str(expand_path(args.worktree).resolve())
         reports_dir = _validate_reports_dir(cfg, args.slot, args.reports, issue_id)
     except (OSError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
+        return _setup_fail(str(exc))
 
     if args.mark_reviewed is not None:
-        return _cmd_round_mark_reviewed(args, cfg, reports_dir, issue_id)
+        return _cmd_round_mark_reviewed(args, cfg, reports_dir, issue_id, expected_wt)
 
     if not args.brief:
-        print("Error: --brief <file> is required.", file=sys.stderr)
-        return 1
+        return _setup_fail("--brief <file> is required")
     if args.timeout is not None and args.timeout <= 0:
-        print("Error: --timeout must be a positive number of seconds.", file=sys.stderr)
-        return 1
+        return _setup_fail("--timeout must be a positive number of seconds")
 
     issue_dir = reports_dir / issue_id
     try:
@@ -1687,6 +1717,8 @@ def _cmd_round(args: argparse.Namespace, cfg: FleetConfig) -> int:
                 conv_id: str | None = None,
             ) -> None:
                 fresh_state = _load_issue_state(reports_dir, issue_dir, issue_id, args.slot)
+                if fresh_state.get("worktree") is None and state.get("worktree") is not None:
+                    fresh_state["worktree"] = state.get("worktree")
                 if fresh_state.get("base_tree") is None and state.get("base_tree") is not None:
                     fresh_state["base_tree"] = state.get("base_tree")
                 if fresh_state.get("prev_tree") is None and state.get("prev_tree") is not None:
@@ -1726,6 +1758,48 @@ def _cmd_round(args: argparse.Namespace, cfg: FleetConfig) -> int:
                     json.dumps(fresh_state, indent=2) + "\n",
                 )
 
+            headless_launched = False
+
+            def _run_post_headless_cleanup() -> None:
+                if summary.get("usage_after") is None:
+                    try:
+                        u_after = _capture_slot_usage(cfg, args.slot)
+                        summary["usage_after"] = u_after
+                        _write_file_at_dir_fd(round_dir_fd, "usage-after.txt", u_after)
+                        steps_log.append(
+                            {
+                                "name": "usage_after",
+                                "passed": True,
+                                "detail": "unavailable" if u_after == "unavailable" else "ok",
+                            }
+                        )
+                    except (KeyboardInterrupt, Exception) as exc:
+                        steps_log.append(
+                            {
+                                "name": "usage_after",
+                                "passed": False,
+                                "detail": type(exc).__name__,
+                            }
+                        )
+                if not any(s.get("name") == "idle_check" for s in steps_log):
+                    try:
+                        idle_ok, idle_detail = _check_and_cleanup_idle(cfg, args.slot)
+                        steps_log.append(
+                            {
+                                "name": "idle_check",
+                                "passed": idle_ok,
+                                "detail": idle_detail,
+                            }
+                        )
+                    except (KeyboardInterrupt, Exception) as exc:
+                        steps_log.append(
+                            {
+                                "name": "idle_check",
+                                "passed": False,
+                                "detail": type(exc).__name__,
+                            }
+                        )
+
             def _fail(
                 step_name: str,
                 detail: str,
@@ -1734,6 +1808,8 @@ def _cmd_round(args: argparse.Namespace, cfg: FleetConfig) -> int:
                 conv_id: str | None = None,
             ) -> int:
                 steps_log.append({"name": step_name, "passed": False, "detail": detail})
+                if headless_launched:
+                    _run_post_headless_cleanup()
                 try:
                     _persist_round(step_name, passed=False, conv_id=conv_id)
                 except (OSError, ValueError) as exc:
@@ -1754,8 +1830,31 @@ def _cmd_round(args: argparse.Namespace, cfg: FleetConfig) -> int:
             try:
                 # 1. verify
                 current_step = "verify"
-                if not _verify_slot_before_run(cfg, args.slot):
+                assigned_wt = cfg.slots[args.slot].worktree
+                if not assigned_wt:
+                    return _fail("verify", f"slot {args.slot!r} has no worktree assigned")
+                if str(Path(assigned_wt).resolve()) != expected_wt:
+                    return _fail(
+                        "verify",
+                        f"slot {args.slot!r} worktree {assigned_wt!r} does not match --worktree {expected_wt!r}",
+                    )
+                state_wt = state.get("worktree")
+                if state_wt is not None and state_wt != expected_wt:
+                    return _fail(
+                        "verify",
+                        f"issue worktree {state_wt!r} does not match --worktree {expected_wt!r}",
+                    )
+                if not _verify_slot_before_run(cfg, args.slot, expected_worktree=expected_wt):
                     return _fail("verify", f"verification failed for slot {args.slot!r}")
+                if state_wt is None:
+                    fresh_state = _load_issue_state(reports_dir, issue_dir, issue_id, args.slot)
+                    fresh_state["worktree"] = expected_wt
+                    _safe_atomic_write_text(
+                        reports_dir,
+                        issue_dir / "state.json",
+                        json.dumps(fresh_state, indent=2) + "\n",
+                    )
+                    state["worktree"] = expected_wt
                 steps_log.append({"name": "verify", "passed": True, "detail": "ok"})
 
                 # 2. usage before
@@ -1773,13 +1872,11 @@ def _cmd_round(args: argparse.Namespace, cfg: FleetConfig) -> int:
 
                 # 3. base snapshot (first round of issue)
                 current_step = "base_snapshot"
-                assigned_wt = cfg.slots[args.slot].worktree
-                if not assigned_wt:
-                    return _fail("base_snapshot", f"slot {args.slot!r} has no worktree assigned")
                 worktree_path = Path(assigned_wt)
                 if state.get("base_tree") is None:
                     base_tree = _snapshot_worktree_tree(worktree_path)
                     fresh_state = _load_issue_state(reports_dir, issue_dir, issue_id, args.slot)
+                    fresh_state["worktree"] = expected_wt
                     fresh_state["base_tree"] = base_tree
                     fresh_state["prev_tree"] = base_tree
                     _safe_atomic_write_text(
@@ -1829,6 +1926,7 @@ def _cmd_round(args: argparse.Namespace, cfg: FleetConfig) -> int:
                     overwrite=False,
                     timeout=args.timeout,
                 )
+                headless_launched = True
                 run_rc = _run_headless(headless_args, cfg, list(args.agy_args))
                 state_dir = fleet_state_dir(cfg)
                 outbox_result_path = state_dir / "slots" / args.slot / "outbox" / round_name / "result.json"
@@ -1949,8 +2047,7 @@ def _cmd_round(args: argparse.Namespace, cfg: FleetConfig) -> int:
                     signal.signal(signal.SIGTERM, prev_sigterm)
                 os.close(round_dir_fd)
     except (OSError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
+        return _setup_fail(str(exc))
 
 
 def _cmd_shell(args: argparse.Namespace, cfg: FleetConfig) -> int:
@@ -2802,10 +2899,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_round = sub.add_parser("round", help="Run a full orchestrated coder round")
     p_round.add_argument("slot")
+    p_round.add_argument("--worktree", required=True, help="Expected host worktree path")
     p_round.add_argument("--issue", required=True, help="Issue identifier")
     p_round.add_argument("--brief", default=None, help="Host brief file path")
     p_round.add_argument("--reports", required=True, help="Host reports directory outside worktree")
-    p_round.add_argument("--fresh", action="store_true", help="Start a fresh conversation instead of --continue-last")
+    p_round.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Start a fresh conversation instead of resuming the last valid conversation from state.json",
+    )
     p_round.add_argument("--timeout", type=float, default=3600.0, help="Headless run timeout in seconds (default: 3600)")
     p_round.add_argument("--mark-reviewed", default=None, help="Mark a passed round as reviewed and advance prev tree")
 

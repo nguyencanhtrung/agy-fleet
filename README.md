@@ -48,6 +48,8 @@ agy-fleet run a1 -- --model gemini-4-hydrogen-medium --mode accept-edits
 # or orchestrated: coder round, then independent review (repeat until PASS)
 agy-fleet round a1 --worktree ~/worktrees/my-repo/feat-issue-8 --issue 8 --brief ~/reports/8/brief-r1.md --reports ~/reports -- --model gemini-4-hydrogen-medium --dangerously-skip-permissions
 agy-fleet review --issue 8 --worktree ~/worktrees/my-repo/feat-issue-8 --reports ~/reports --context ~/reports/8/context.md
+# after PASS: final full-issue diff review
+agy-fleet review --final --issue 8 --worktree ~/worktrees/my-repo/feat-issue-8 --reports ~/reports --context ~/reports/8/context.md
 
 # quota; done: sync transcripts, free the slot, then remove the worktree
 agy-fleet usage

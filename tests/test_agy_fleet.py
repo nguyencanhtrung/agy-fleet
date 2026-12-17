@@ -192,6 +192,9 @@ class TestNetworkSubnet(unittest.TestCase):
                 plain = generate_compose(load_config(self._cfg(root, "")))
             self.assertIn('networks:\n  default:\n    ipam:\n      config:\n        - subnet: "10.200.1.0/24"\n', pinned)
             self.assertNotIn("networks:", plain)
+            with patch("agy_fleet.config.shutil.which", return_value=None):
+                mask = generate_compose(load_config(self._cfg(root, 'network_subnet = "10.200.1.0/255.255.255.0"')))
+            self.assertIn('- subnet: "10.200.1.0/24"', mask)
             if shutil.which("docker"):
                 proc = subprocess.run(
                     ["docker", "compose", "-p", "t16", "-f", "-", "config", "--format", "json"],

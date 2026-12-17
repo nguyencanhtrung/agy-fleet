@@ -304,6 +304,7 @@ def load_config(path: Path) -> FleetConfig:
                 "Invalid [defaults] network_subnet: use an IPv4 CIDR of /29 or wider,"
                 f" e.g. 10.200.1.0/24 (got {defaults.network_subnet!r})"
             )
+        defaults.network_subnet = str(net)  # canonical a.b.c.d/nn for compose
 
     repos: dict[str, RepoConfig] = {}
     for name, r_raw in raw.get("repos", {}).items():

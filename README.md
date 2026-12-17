@@ -42,9 +42,8 @@ git worktree add ~/worktrees/my-repo/feat-issue-8 -b feat/issue-8
 agy-fleet assign a1 ~/worktrees/my-repo/feat-issue-8
 agy-fleet verify a1 --worktree ~/worktrees/my-repo/feat-issue-8
 
-# interactive, e.g. coder and reviewer side by side in two panes on two accounts
+# interactive (each slot has its own account and its own worktree)
 agy-fleet run a1 -- --model gemini-4-hydrogen-medium --mode accept-edits
-agy-fleet run a2 -- --model gemini-4-hydrogen-medium --mode plan   # a2 assigned + verified the same way
 
 # or orchestrated: coder round, then independent review (repeat until PASS)
 agy-fleet round a1 --worktree ~/worktrees/my-repo/feat-issue-8 --issue 8 --brief ~/reports/8/brief-r1.md --reports ~/reports -- --model gemini-4-hydrogen-medium --dangerously-skip-permissions
@@ -52,15 +51,15 @@ agy-fleet review --issue 8 --worktree ~/worktrees/my-repo/feat-issue-8 --reports
 
 # quota; done: sync transcripts, free the slot, then remove the worktree
 agy-fleet usage
-agy-fleet release a1 --expect-worktree ~/worktrees/my-repo/feat-issue-8
-git worktree remove ~/worktrees/my-repo/feat-issue-8
+agy-fleet release a1 --expect-worktree ~/worktrees/my-repo/feat-issue-8 \
+  && git worktree remove ~/worktrees/my-repo/feat-issue-8
 ```
 
 ## Commands
 
 | Command | Does |
 |---|---|
-| `init`, `build` | Check prerequisites, build the `agy-base` image, write `compose.yaml` |
+| `init`, `build` | Set up (prerequisites, image, state dirs, `compose.yaml`); rebuild the `agy-base` image |
 | `up`, `down` | Start or stop slot containers |
 | `login`, `logout` | Sign a slot in or out |
 | `assign`, `unassign` | Bind a worktree (or standalone repo) to a slot, or remove it |

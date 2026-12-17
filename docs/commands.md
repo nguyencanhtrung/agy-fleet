@@ -11,7 +11,8 @@
 | `unassign <slot> [--expect-worktree <wt>]` | Remove worktree/repo mount from slot |
 | `verify <slot> --worktree <wt> [--json]` | Verify slot target, live mount allowlist, and no Git host credentials (fail-closed) |
 | `run <slot> [--headless --brief <f>] [--conversation <id> \| --continue-last] [--round <name>] [--overwrite] [--timeout <s>] [--skip-verify] [-- <agy-args...>]` | Execute `agy` in slot (verified by default; `--skip-verify` for interactive only) |
-| `round <slot> --worktree <wt> --issue <id> --brief <f> --reports <dir> [--fresh] [--timeout <s>] [--override-stop] [--mark-reviewed <round>] [-- <agy-args...>]` | Run one orchestrated coder round (verify, usage, snapshot, headless run, result, idle check, diff); `--override-stop` runs one round past a STOP; `--mark-reviewed <round>` marks a passed round reviewed without `review` |
+| `round <slot> --worktree <wt> --issue <id> --brief <f> --reports <dir> [--fresh] [--timeout <s>] [--override-stop] [-- <agy-args...>]` | Run one orchestrated coder round (verify, usage, snapshot, headless run, result, idle check, diff); `--override-stop` runs one round past a STOP |
+| `round <slot> --worktree <wt> --issue <id> --reports <dir> --mark-reviewed <round>` | Mark a passed round reviewed without running `review` |
 | `review --issue <id> --worktree <wt> --reports <dir> --context <file> [--final] [--timeout <s>]` | Run independent reviewer on newest unreviewed passed round (or `--final` full diff), record verdict/usage, and advance `prev_tree` |
 | `release <slot> --expect-worktree <wt>` | Run `sync-llmtop` then `unassign --expect-worktree`, stopping at the first failure |
 | `shell <slot>` | Open interactive bash in slot `working_dir` |

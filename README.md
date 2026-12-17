@@ -6,10 +6,10 @@ Isolated multi-account container runner for Antigravity CLI (`agy`): one contain
 
 - **One slot, one account:** each slot is its own container, home volume and private state dir; sign in once per slot with `agy login --no-browser`. See [architecture](docs/architecture.md).
 - **Worktree mode:** a slot mounts one host worktree read-write and its Git metadata read-only, with no host Git or SSH credentials. A standalone clone mode is available for a VPS ([configuration](docs/configuration.md#standalone-mode-vps)).
-- **Fail-closed checks:** `verify` (run before launch by default) checks the slot target, the live mounts and that no Git host credentials are inside. See [security](docs/security.md).
-- **Toolchain per slot:** the tools a worktree declares (`mise.toml`, `.nvmrc`, `package.json` `engines.node`, ...) are installed into that slot on `assign`.
+- **Fail-closed checks:** `verify` (run before launch by default) checks the slot target, the live mounts and that no Git host credentials are inside. Known limits (e.g. nested `.git` dirs inside a worktree): [security](docs/security.md).
+- **Toolchain per slot:** the tools a worktree declares (`mise.toml`, `.nvmrc`, `package.json` `engines.node`, ...) are installed into that slot on `assign` ([architecture](docs/architecture.md)).
 - **Headless and orchestrated rounds:** `round` runs one coder round and keeps its result, usage and diff on the host; `review` runs an independent reviewer and signals when to stop; `release` syncs and frees the slot. See [headless rounds](docs/headless-rounds.md) and [orchestrated rounds](docs/orchestrated-rounds.md).
-- **Integrations:** `llmyard` is available read-only in every slot; `sync-llmtop` copies slot transcripts so `llmtop` counts them.
+- **Integrations:** `llmyard` is available read-only in every slot; `sync-llmtop` copies slot transcripts so `llmtop` counts them ([architecture](docs/architecture.md)).
 - **Pinned network:** optional `network_subnet` keeps the fleet's Docker network off your LAN ([configuration](docs/configuration.md)).
 
 > **TOS note:** uses unmodified official `agy` binaries with manual per-slot sign-in. Keep accounts out of a shared Google One Family Group to keep separate quota pools.
@@ -42,14 +42,16 @@ git worktree add ~/worktrees/my-repo/feat-issue-8 -b feat/issue-8
 agy-fleet assign a1 ~/worktrees/my-repo/feat-issue-8
 agy-fleet verify a1 --worktree ~/worktrees/my-repo/feat-issue-8
 
-# interactive
+# interactive, e.g. coder and reviewer side by side in two panes on two accounts
 agy-fleet run a1 -- --model gemini-4-hydrogen-medium --mode accept-edits
+agy-fleet run a2 -- --model gemini-4-hydrogen-medium --mode plan   # a2 assigned + verified the same way
 
 # or orchestrated: coder round, then independent review (repeat until PASS)
 agy-fleet round a1 --worktree ~/worktrees/my-repo/feat-issue-8 --issue 8 --brief ~/reports/8/brief-r1.md --reports ~/reports -- --model gemini-4-hydrogen-medium --dangerously-skip-permissions
 agy-fleet review --issue 8 --worktree ~/worktrees/my-repo/feat-issue-8 --reports ~/reports --context ~/reports/8/context.md
 
-# done: sync transcripts, free the slot, then remove the worktree
+# quota; done: sync transcripts, free the slot, then remove the worktree
+agy-fleet usage
 agy-fleet release a1 --expect-worktree ~/worktrees/my-repo/feat-issue-8
 git worktree remove ~/worktrees/my-repo/feat-issue-8
 ```

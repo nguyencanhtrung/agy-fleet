@@ -9,7 +9,7 @@ state_dir = "~/.agy-fleet"
 cpus = 2
 memory = "4g"
 # Pin the fleet network so Docker does not pick a subnet that overlaps your LAN
-# network_subnet = "10.200.1.0/24"
+# network_subnet = "10.200.1.0/24"   # one distinct subnet per fleet
 
 [repos.example]
 url = "git@github.com:org/example.git"

@@ -145,6 +145,18 @@ def generate_compose(cfg: FleetConfig) -> str:
         for vol in volumes:
             lines.append(f"      - {_q(vol)}")
 
+    if cfg.defaults.network_subnet:
+        lines.extend(
+            [
+                "",
+                "networks:",
+                "  default:",
+                "    ipam:",
+                "      config:",
+                f"        - subnet: {_q(cfg.defaults.network_subnet)}",
+            ]
+        )
+
     lines.append("")
     lines.append("volumes:")
     for vol_name in top_volumes:

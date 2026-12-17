@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+import ipaddress
 import json
 import os
 import re
@@ -28,6 +29,7 @@ class DefaultsConfig:
     state_dir: str = "~/.agy-fleet"
     cpus: float = 2
     memory: str = "4g"
+    network_subnet: str | None = None
 
 
 @dataclass
@@ -287,7 +289,15 @@ def load_config(path: Path) -> FleetConfig:
         state_dir=str(d_raw.get("state_dir", "~/.agy-fleet")),
         cpus=d_raw.get("cpus", 2),
         memory=str(d_raw.get("memory", "4g")),
+        network_subnet=(
+            str(d_raw["network_subnet"]) if d_raw.get("network_subnet") else None
+        ),
     )
+    if defaults.network_subnet:
+        try:
+            ipaddress.ip_network(defaults.network_subnet)
+        except ValueError as exc:
+            raise ValueError(f"Invalid [defaults] network_subnet: {exc}") from None
 
     repos: dict[str, RepoConfig] = {}
     for name, r_raw in raw.get("repos", {}).items():

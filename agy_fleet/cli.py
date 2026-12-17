@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 from datetime import datetime, timezone
+import errno
+import fcntl
 import json
 import os
 import re
 import secrets
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -68,13 +73,16 @@ def _run(
     *,
     capture: bool = False,
     check: bool = True,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        cmd,
-        text=True,
-        capture_output=capture,
-        check=check,
-    )
+    kwargs: dict[str, object] = {
+        "text": True,
+        "capture_output": capture,
+        "check": check,
+    }
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    return subprocess.run(cmd, **kwargs)  # type: ignore[arg-type]
 
 
 def _ensure_slot_dirs(cfg: FleetConfig, slots: list[str] | None = None) -> None:
@@ -765,7 +773,7 @@ def _safe_mkdir_nofollow(base: Path, target_dir: Path, *, overwrite: bool = Fals
     return os.open(target_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 
 
-def _write_file_at_dir_fd(dir_fd: int, filename: str, text: str) -> None:
+def _write_file_at_dir_fd(dir_fd: int, filename: str, text: str | bytes) -> None:
     """Atomically write filename inside dir_fd using O_EXCL|O_NOFOLLOW temp file + renameat."""
     try:
         st = os.lstat(filename, dir_fd=dir_fd)
@@ -785,8 +793,12 @@ def _write_file_at_dir_fd(dir_fd: int, filename: str, text: str) -> None:
         dir_fd=dir_fd,
     )
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
+        if isinstance(text, bytes):
+            with os.fdopen(fd, "wb") as f:
+                f.write(text)
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
         os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except Exception:
         try:
@@ -1194,6 +1206,751 @@ def _cmd_run(args: argparse.Namespace, cfg: FleetConfig) -> int:
     cmd.extend([svc, "agy", *agy_args])
     proc = subprocess.run(cmd, check=False)
     return proc.returncode
+
+
+def _validate_issue_id(issue_id: str) -> str:
+    if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", issue_id):
+        raise ValueError(
+            f"Invalid issue id {issue_id!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$"
+        )
+    return issue_id
+
+
+def _assert_path_outside_forbidden(cfg: FleetConfig, target: Path, label: str) -> None:
+    target_resolved = target.resolve()
+
+    state_resolved = fleet_state_dir(cfg).resolve()
+    if target_resolved.is_relative_to(state_resolved):
+        raise ValueError(
+            f"{label} {target} must be outside fleet state dir {state_resolved}."
+        )
+
+    for slot_cfg in cfg.slots.values():
+        if not slot_cfg.worktree:
+            continue
+        wt_path = Path(slot_cfg.worktree)
+        wt_resolved = wt_path.resolve()
+        if target_resolved.is_relative_to(wt_resolved):
+            raise ValueError(
+                f"{label} {target} must be outside slot worktree {wt_resolved}."
+            )
+        try:
+            common_git = resolve_worktree_git_dir(wt_path).resolve()
+        except (OSError, ValueError):
+            common_git = None
+        if common_git is not None:
+            if target_resolved.is_relative_to(common_git):
+                raise ValueError(
+                    f"{label} {target} must be outside common git dir {common_git}."
+                )
+            if common_git.name == ".git":
+                main_checkout = common_git.parent.resolve()
+                if target_resolved.is_relative_to(main_checkout):
+                    raise ValueError(
+                        f"{label} {target} must be outside main checkout {main_checkout}."
+                    )
+
+
+def _validate_reports_dir(cfg: FleetConfig, slot: str, raw_reports: str, issue_id: str) -> Path:
+    reports_dir = expand_path(raw_reports)
+    _safe_lstat_check(reports_dir, expect_dir=True)
+    _assert_path_outside_forbidden(cfg, reports_dir, "Reports directory")
+    _assert_path_outside_forbidden(cfg, reports_dir / issue_id, "Issue reports directory")
+
+    if not reports_dir.exists():
+        reports_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    _safe_lstat_check(reports_dir, expect_dir=True)
+    return reports_dir
+
+
+@contextlib.contextmanager
+def _acquire_issue_lock(reports_dir: Path, issue_dir: Path):
+    issue_dir_fd = _safe_mkdir_nofollow(reports_dir, issue_dir, overwrite=True)
+    os.close(issue_dir_fd)
+    lock_path = issue_dir / ".lock"
+    _assert_no_symlink_components(reports_dir, lock_path)
+    _safe_lstat_check(lock_path, expect_dir=False)
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+            raise ValueError(f"Expected regular lock file at {lock_path}")
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES):
+                raise ValueError(
+                    f"Issue lock is already held by another round or --mark-reviewed: {lock_path}"
+                ) from exc
+            raise
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(lock_fd)
+
+
+def _load_issue_state(
+    reports_dir: Path,
+    issue_dir: Path,
+    issue_id: str,
+    slot: str,
+    *,
+    require_exists: bool = False,
+) -> dict[str, object]:
+    state_path = issue_dir / "state.json"
+    _assert_no_symlink_components(reports_dir, state_path)
+    _safe_lstat_check(state_path, expect_dir=False)
+    try:
+        raw = _safe_read_text_nofollow(reports_dir, state_path, max_bytes=4 * 1024 * 1024)
+    except FileNotFoundError:
+        if require_exists:
+            raise ValueError(f"Missing state file: {state_path}")
+        return {
+            "issue": issue_id,
+            "slot": slot,
+            "base_tree": None,
+            "prev_tree": None,
+            "last_round_number": 0,
+            "rounds": [],
+        }
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid state file format at {state_path}")
+    return data
+
+
+def _reconcile_leftover_round_dirs(
+    reports_dir: Path,
+    issue_dir: Path,
+    issue_id: str,
+    state: dict[str, object],
+) -> None:
+    rounds = state.get("rounds")
+    if not isinstance(rounds, list):
+        rounds = []
+        state["rounds"] = rounds
+    recorded = {r.get("round") for r in rounds if isinstance(r, dict)}
+    pattern = re.compile(rf"^{re.escape(issue_id)}-r([1-9][0-9]*)([a-z]?)$")
+    added = False
+    leftovers: list[tuple[int, int, str]] = []
+    for entry in issue_dir.iterdir():
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        m = pattern.fullmatch(entry.name)
+        if not m or entry.name in recorded:
+            continue
+        num = int(m.group(1))
+        suffix = m.group(2)
+        attempt = 1 if not suffix else (ord(suffix) - ord("a") + 1)
+        leftovers.append((num, attempt, entry.name))
+
+    for num, attempt, name in sorted(leftovers):
+        rounds.append(
+            {
+                "round": name,
+                "number": num,
+                "attempt": attempt,
+                "status": "failed",
+                "failed_step": "aborted",
+                "new_tree": None,
+                "conversation_id": None,
+            }
+        )
+        added = True
+
+    if added:
+        _safe_atomic_write_text(
+            reports_dir,
+            issue_dir / "state.json",
+            json.dumps(state, indent=2) + "\n",
+        )
+
+
+def _next_round_name(issue_id: str, state: dict[str, object]) -> tuple[str, int, int]:
+    last_num = int(state.get("last_round_number") or 0)
+    rounds = state.get("rounds")
+    if not isinstance(rounds, list):
+        rounds = []
+    next_num = last_num + 1
+    if rounds and isinstance(rounds[-1], dict) and rounds[-1].get("status") != "passed":
+        attempts = sum(
+            1 for r in rounds if isinstance(r, dict) and r.get("number") == next_num
+        ) + 1
+    else:
+        attempts = 1
+    if attempts > 26:
+        raise ValueError(f"Too many retry attempts ({attempts}) for round {next_num}")
+    suffix = "" if attempts == 1 else chr(ord("a") + attempts - 1)
+    return _validate_round_name(f"{issue_id}-r{next_num}{suffix}"), next_num, attempts
+
+
+def _capture_slot_usage(cfg: FleetConfig, slot: str) -> str:
+    svc = service_name(slot)
+    try:
+        proc = _run(
+            [*_compose_base(cfg), "exec", "-T", svc, "agy", "usage"],
+            capture=True,
+            check=False,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+        return "unavailable"
+    if proc.returncode != 0:
+        return "unavailable"
+    return proc.stdout if proc.stdout else "unavailable"
+
+
+def _snapshot_worktree_tree(worktree: Path) -> str:
+    with tempfile.TemporaryDirectory() as tmp_idx_dir:
+        tmp_index = Path(tmp_idx_dir) / "index"
+        env = os.environ.copy()
+        env["GIT_INDEX_FILE"] = str(tmp_index)
+        for git_args in (["read-tree", "HEAD"], ["add", "-A"], ["write-tree"]):
+            proc = subprocess.run(
+                ["git", *git_args],
+                cwd=worktree,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout).strip() or f"git {git_args[0]} failed"
+                raise ValueError(err)
+        tree_id = proc.stdout.strip()
+        if not re.fullmatch(r"^[0-9a-f]{40,64}$", tree_id):
+            raise ValueError(f"Unexpected git write-tree output: {tree_id!r}")
+        return tree_id
+
+
+def _parse_docker_top_cmds(stdout: str) -> list[str]:
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return []
+    ncols = len(lines[0].split())
+    if ncols < 1:
+        return []
+    cmds: list[str] = []
+    for line in lines[1:]:
+        parts = line.split(None, ncols - 1)
+        if len(parts) >= ncols:
+            cmds.append(parts[ncols - 1].strip())
+    return cmds
+
+
+def _is_idle_cmds(cmds: list[str]) -> bool:
+    if len(cmds) != 1:
+        return False
+    tokens = cmds[0].split()
+    return bool(tokens) and Path(tokens[0]).name == "sleep" and tokens[1:] == ["infinity"]
+
+
+def _check_and_cleanup_idle(cfg: FleetConfig, slot: str) -> tuple[bool, str]:
+    cname = container_name(cfg.config_path, slot)
+    svc = service_name(slot)
+
+    def _top() -> tuple[bool, list[str], str]:
+        try:
+            proc = _run([*_docker_base(cfg), "top", cname], capture=True, check=False)
+        except OSError as exc:
+            return False, [], str(exc)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip() or f"docker top exited {proc.returncode}"
+            return False, [], err
+        cmds = _parse_docker_top_cmds(proc.stdout)
+        return _is_idle_cmds(cmds), cmds, ""
+
+    idle, cmds, err = _top()
+    if err:
+        return False, err
+    if idle:
+        return True, "idle"
+
+    leftovers: list[str] = []
+    for cmd_str in cmds:
+        tokens = cmd_str.split()
+        if not tokens:
+            continue
+        exe = Path(tokens[0]).name
+        if exe != "sleep" and exe not in leftovers:
+            leftovers.append(exe)
+
+    for name in leftovers:
+        try:
+            _run(
+                [*_compose_base(cfg), "exec", "-T", svc, "pkill", "-u", "dev", "-x", "--", re.escape(name)],
+                capture=True,
+                check=False,
+            )
+        except OSError:
+            pass
+
+    idle, cmds, err = _top()
+    if err:
+        return False, err
+    actions = f"killed leftovers: {', '.join(leftovers)}" if leftovers else "no pkillable leftovers"
+    if idle:
+        return True, actions
+
+    try:
+        restart_proc = _run(
+            [*_compose_base(cfg), "restart", svc],
+            capture=True,
+            check=False,
+        )
+    except OSError as exc:
+        return False, f"{actions}; restart failed: {exc}"
+    if restart_proc.returncode != 0:
+        rerr = (restart_proc.stderr or restart_proc.stdout).strip() or f"exit {restart_proc.returncode}"
+        return False, f"{actions}; restart failed: {rerr}"
+
+    idle, cmds, err = _top()
+    if err:
+        return False, f"{actions}; restarted {svc}; {err}"
+    if idle:
+        return True, f"{actions}; restarted {svc}"
+    return False, f"{actions}; restarted {svc}; still not idle ({len(cmds)} procs)"
+
+
+def _cmd_round_mark_reviewed(
+    args: argparse.Namespace,
+    cfg: FleetConfig,
+    reports_dir: Path,
+    issue_id: str,
+) -> int:
+    if args.brief or args.fresh or args.agy_args:
+        print(
+            "Error: --mark-reviewed cannot be combined with --brief, --fresh, or agy args.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        target_round = _validate_round_name(args.mark_reviewed)
+        issue_dir = reports_dir / issue_id
+        with _acquire_issue_lock(reports_dir, issue_dir):
+            state = _load_issue_state(
+                reports_dir,
+                issue_dir,
+                issue_id,
+                args.slot,
+                require_exists=True,
+            )
+            summary_path = issue_dir / target_round / "summary.json"
+            raw_summary = _safe_read_text_nofollow(
+                reports_dir,
+                summary_path,
+                max_bytes=4 * 1024 * 1024,
+            )
+            summary = json.loads(raw_summary)
+
+            if (
+                not isinstance(summary, dict)
+                or summary.get("round") != target_round
+                or summary.get("passed") is not True
+                or summary.get("failed_step") is not None
+            ):
+                print(
+                    f"Error: refusing --mark-reviewed for {target_round!r}: round did not pass all steps or round mismatch.",
+                    file=sys.stderr,
+                )
+                return 1
+            steps = summary.get("steps")
+            if (
+                not isinstance(steps, list)
+                or not steps
+                or not all(isinstance(s, dict) and s.get("passed") is True for s in steps)
+            ):
+                print(
+                    f"Error: refusing --mark-reviewed for {target_round!r}: summary steps incomplete.",
+                    file=sys.stderr,
+                )
+                return 1
+            trees = summary.get("trees")
+            new_tree = trees.get("new") if isinstance(trees, dict) else None
+            if not isinstance(new_tree, str) or not re.fullmatch(r"^[0-9a-f]{40,64}$", new_tree):
+                print(
+                    f"Error: refusing --mark-reviewed for {target_round!r}: missing valid new tree id.",
+                    file=sys.stderr,
+                )
+                return 1
+
+            rounds = state.get("rounds")
+            if not isinstance(rounds, list):
+                print(
+                    f"Error: refusing --mark-reviewed for {target_round!r}: invalid state rounds.",
+                    file=sys.stderr,
+                )
+                return 1
+            target_idx: int | None = None
+            for idx, r in enumerate(rounds):
+                if isinstance(r, dict) and r.get("round") == target_round and r.get("status") == "passed":
+                    target_idx = idx
+                    break
+            if target_idx is None:
+                print(
+                    f"Error: refusing --mark-reviewed for {target_round!r}: passed round not found in state.json.",
+                    file=sys.stderr,
+                )
+                return 1
+
+            cur_prev = state.get("prev_tree")
+            if isinstance(cur_prev, str) and cur_prev != state.get("base_tree"):
+                prev_idx: int | None = None
+                for idx, r in enumerate(rounds):
+                    if isinstance(r, dict) and r.get("status") == "passed" and r.get("new_tree") == cur_prev:
+                        prev_idx = idx
+                if prev_idx is not None and target_idx < prev_idx:
+                    print(
+                        f"Error: refusing --mark-reviewed for {target_round!r}: target round is older than current prev_tree.",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+            state["prev_tree"] = new_tree
+            _safe_atomic_write_text(
+                reports_dir,
+                issue_dir / "state.json",
+                json.dumps(state, indent=2) + "\n",
+            )
+    except (OSError, ValueError) as exc:
+        print(f"Error: cannot mark round reviewed: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Marked round {target_round!r} reviewed for issue {issue_id!r} (prev={new_tree}).")
+    return 0
+
+
+def _safe_validate_conv_id(raw_cid: object) -> tuple[str | None, bool]:
+    if not isinstance(raw_cid, str) or not raw_cid.strip():
+        return None, False
+    try:
+        return _validate_conversation_id(raw_cid.strip()), False
+    except ValueError:
+        return None, True
+
+
+def _cmd_round(args: argparse.Namespace, cfg: FleetConfig) -> int:
+    _resolve_slots_arg(cfg, args.slot)
+    try:
+        issue_id = _validate_issue_id(args.issue)
+        reports_dir = _validate_reports_dir(cfg, args.slot, args.reports, issue_id)
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.mark_reviewed is not None:
+        return _cmd_round_mark_reviewed(args, cfg, reports_dir, issue_id)
+
+    if not args.brief:
+        print("Error: --brief <file> is required.", file=sys.stderr)
+        return 1
+    if args.timeout is not None and args.timeout <= 0:
+        print("Error: --timeout must be a positive number of seconds.", file=sys.stderr)
+        return 1
+
+    issue_dir = reports_dir / issue_id
+    try:
+        with _acquire_issue_lock(reports_dir, issue_dir):
+            state = _load_issue_state(reports_dir, issue_dir, issue_id, args.slot)
+            _reconcile_leftover_round_dirs(reports_dir, issue_dir, issue_id, state)
+            round_name, round_num, attempt = _next_round_name(issue_id, state)
+            round_dir = issue_dir / round_name
+            round_dir_fd = _safe_mkdir_nofollow(reports_dir, round_dir, overwrite=False)
+
+            steps_log: list[dict[str, object]] = []
+            summary: dict[str, object] = {
+                "issue": issue_id,
+                "slot": args.slot,
+                "round": round_name,
+                "passed": False,
+                "failed_step": None,
+                "steps": steps_log,
+                "trees": {
+                    "base": state.get("base_tree"),
+                    "prev": state.get("prev_tree"),
+                    "new": None,
+                },
+                "usage_before": None,
+                "usage_after": None,
+                "conversation_id": None,
+            }
+
+            def _persist_round(
+                failed_step: str | None,
+                *,
+                passed: bool,
+                new_tree: str | None = None,
+                conv_id: str | None = None,
+            ) -> None:
+                fresh_state = _load_issue_state(reports_dir, issue_dir, issue_id, args.slot)
+                if fresh_state.get("base_tree") is None and state.get("base_tree") is not None:
+                    fresh_state["base_tree"] = state.get("base_tree")
+                if fresh_state.get("prev_tree") is None and state.get("prev_tree") is not None:
+                    fresh_state["prev_tree"] = state.get("prev_tree")
+
+                summary["passed"] = passed
+                summary["failed_step"] = failed_step
+                summary["trees"] = {
+                    "base": fresh_state.get("base_tree"),
+                    "prev": fresh_state.get("prev_tree"),
+                    "new": new_tree,
+                }
+                if conv_id:
+                    summary["conversation_id"] = conv_id
+                _write_file_at_dir_fd(round_dir_fd, "summary.json", json.dumps(summary, indent=2) + "\n")
+
+                rounds_list = fresh_state.get("rounds")
+                if not isinstance(rounds_list, list):
+                    rounds_list = []
+                    fresh_state["rounds"] = rounds_list
+                rounds_list.append(
+                    {
+                        "round": round_name,
+                        "number": round_num,
+                        "attempt": attempt,
+                        "status": "passed" if passed else "failed",
+                        "failed_step": failed_step,
+                        "new_tree": new_tree,
+                        "conversation_id": conv_id,
+                    }
+                )
+                if passed:
+                    fresh_state["last_round_number"] = round_num
+                _safe_atomic_write_text(
+                    reports_dir,
+                    issue_dir / "state.json",
+                    json.dumps(fresh_state, indent=2) + "\n",
+                )
+
+            def _fail(
+                step_name: str,
+                detail: str,
+                *,
+                exit_code: int = 1,
+                conv_id: str | None = None,
+            ) -> int:
+                steps_log.append({"name": step_name, "passed": False, "detail": detail})
+                try:
+                    _persist_round(step_name, passed=False, conv_id=conv_id)
+                except (OSError, ValueError) as exc:
+                    print(f"Error: failed to persist round summary: {exc}", file=sys.stderr)
+                print(f"Round {round_name!r} failed: step={step_name} ({detail})", file=sys.stderr)
+                return exit_code if exit_code != 0 else 1
+
+            prev_sigterm = None
+            is_main_thread = threading.current_thread() is threading.main_thread()
+            if is_main_thread:
+                def _on_sigterm(_signum: int, _frame: object) -> None:
+                    raise KeyboardInterrupt()
+
+                prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+
+            current_step = "verify"
+            conv_id: str | None = None
+            try:
+                # 1. verify
+                current_step = "verify"
+                if not _verify_slot_before_run(cfg, args.slot):
+                    return _fail("verify", f"verification failed for slot {args.slot!r}")
+                steps_log.append({"name": "verify", "passed": True, "detail": "ok"})
+
+                # 2. usage before
+                current_step = "usage_before"
+                usage_before = _capture_slot_usage(cfg, args.slot)
+                summary["usage_before"] = usage_before
+                _write_file_at_dir_fd(round_dir_fd, "usage-before.txt", usage_before)
+                steps_log.append(
+                    {
+                        "name": "usage_before",
+                        "passed": True,
+                        "detail": "unavailable" if usage_before == "unavailable" else "ok",
+                    }
+                )
+
+                # 3. base snapshot (first round of issue)
+                current_step = "base_snapshot"
+                assigned_wt = cfg.slots[args.slot].worktree
+                if not assigned_wt:
+                    return _fail("base_snapshot", f"slot {args.slot!r} has no worktree assigned")
+                worktree_path = Path(assigned_wt)
+                if state.get("base_tree") is None:
+                    base_tree = _snapshot_worktree_tree(worktree_path)
+                    fresh_state = _load_issue_state(reports_dir, issue_dir, issue_id, args.slot)
+                    fresh_state["base_tree"] = base_tree
+                    fresh_state["prev_tree"] = base_tree
+                    _safe_atomic_write_text(
+                        reports_dir,
+                        issue_dir / "state.json",
+                        json.dumps(fresh_state, indent=2) + "\n",
+                    )
+                    state["base_tree"] = base_tree
+                    state["prev_tree"] = base_tree
+                    steps_log.append({"name": "base_snapshot", "passed": True, "detail": f"base={base_tree}"})
+                else:
+                    steps_log.append(
+                        {"name": "base_snapshot", "passed": True, "detail": f"existing base={state['base_tree']}"}
+                    )
+
+                # 4. headless run
+                current_step = "headless_run"
+                rounds_list = state.get("rounds")
+                last_conv_id: str | None = None
+                had_agy_round = isinstance(rounds_list, list) and any(
+                    isinstance(r, dict)
+                    and (
+                        r.get("status") == "passed"
+                        or r.get("failed_step")
+                        not in ("verify", "usage_before", "base_snapshot", "aborted")
+                    )
+                    for r in rounds_list
+                )
+                if not bool(args.fresh) and had_agy_round and isinstance(rounds_list, list):
+                    for r in reversed(rounds_list):
+                        if isinstance(r, dict):
+                            valid_cid, _ = _safe_validate_conv_id(r.get("conversation_id"))
+                            if valid_cid is not None:
+                                last_conv_id = valid_cid
+                                break
+                    if last_conv_id is None:
+                        return _fail(
+                            "headless_run",
+                            "no valid conversation_id from prior round; pass --fresh to start a new conversation",
+                        )
+                headless_args = argparse.Namespace(
+                    slot=args.slot,
+                    brief=args.brief,
+                    conversation=last_conv_id,
+                    continue_last=False,
+                    round=round_name,
+                    overwrite=False,
+                    timeout=args.timeout,
+                )
+                run_rc = _run_headless(headless_args, cfg, list(args.agy_args))
+                state_dir = fleet_state_dir(cfg)
+                outbox_result_path = state_dir / "slots" / args.slot / "outbox" / round_name / "result.json"
+                if run_rc != 0:
+                    failed_conv_id: str | None = None
+                    fail_detail = f"exit={run_rc}"
+                    try:
+                        raw_res = _safe_read_text_nofollow(
+                            state_dir,
+                            outbox_result_path,
+                            max_bytes=16 * 1024 * 1024,
+                        )
+                        res_obj = json.loads(raw_res)
+                        if isinstance(res_obj, dict):
+                            failed_conv_id, cid_invalid = _safe_validate_conv_id(res_obj.get("conversation_id"))
+                            if cid_invalid:
+                                fail_detail += " (invalid conversation_id ignored)"
+                    except (OSError, ValueError):
+                        pass
+                    return _fail("headless_run", fail_detail, exit_code=run_rc, conv_id=failed_conv_id)
+                steps_log.append({"name": "headless_run", "passed": True, "detail": "exit=0"})
+
+                # 5. result check
+                current_step = "result_check"
+                raw_result = _safe_read_text_nofollow(
+                    state_dir,
+                    outbox_result_path,
+                    max_bytes=16 * 1024 * 1024,
+                )
+                result_obj = json.loads(raw_result)
+                if not isinstance(result_obj, dict):
+                    return _fail("result_check", "invalid result.json object")
+
+                _write_file_at_dir_fd(round_dir_fd, "result.json", json.dumps(result_obj, indent=2) + "\n")
+                response_val = result_obj.get("response")
+                response_text = response_val if isinstance(response_val, str) else ""
+                _write_file_at_dir_fd(round_dir_fd, "response.md", response_text)
+
+                conv_id, cid_invalid = _safe_validate_conv_id(result_obj.get("conversation_id"))
+                cid_note = " (invalid conversation_id ignored)" if cid_invalid else ""
+                status_val = result_obj.get("status")
+                exit_val = result_obj.get("exit_code")
+                if status_val != "SUCCESS" or type(exit_val) is not int or exit_val != 0:
+                    return _fail(
+                        "result_check",
+                        f"status={status_val!r} exit_code={exit_val!r}{cid_note}",
+                        conv_id=conv_id,
+                    )
+                steps_log.append(
+                    {
+                        "name": "result_check",
+                        "passed": True,
+                        "detail": f"status=SUCCESS exit_code=0{cid_note}",
+                    }
+                )
+
+                # 6. usage after
+                current_step = "usage_after"
+                usage_after = _capture_slot_usage(cfg, args.slot)
+                summary["usage_after"] = usage_after
+                _write_file_at_dir_fd(round_dir_fd, "usage-after.txt", usage_after)
+                steps_log.append(
+                    {
+                        "name": "usage_after",
+                        "passed": True,
+                        "detail": "unavailable" if usage_after == "unavailable" else "ok",
+                    }
+                )
+
+                # 7. idle check
+                current_step = "idle_check"
+                idle_ok, idle_detail = _check_and_cleanup_idle(cfg, args.slot)
+                if not idle_ok:
+                    return _fail("idle_check", idle_detail, conv_id=conv_id)
+                steps_log.append({"name": "idle_check", "passed": True, "detail": idle_detail})
+
+                # 8. new snapshot and diff
+                current_step = "snapshot_and_diff"
+                new_tree = _snapshot_worktree_tree(worktree_path)
+                fresh_state = _load_issue_state(reports_dir, issue_dir, issue_id, args.slot)
+                from_tree = str(
+                    fresh_state["prev_tree"] if fresh_state.get("prev_tree") else fresh_state["base_tree"]
+                )
+                diff_proc = subprocess.run(
+                    ["git", "diff", "--no-ext-diff", "--no-textconv", "--binary", from_tree, new_tree],
+                    cwd=worktree_path,
+                    text=False,
+                    capture_output=True,
+                    check=False,
+                )
+                if diff_proc.returncode != 0:
+                    err = (
+                        (diff_proc.stderr or diff_proc.stdout).decode("utf-8", errors="replace").strip()
+                        or "git diff failed"
+                    )
+                    raise ValueError(err)
+                _write_file_at_dir_fd(round_dir_fd, "diff.patch", diff_proc.stdout)
+                steps_log.append(
+                    {
+                        "name": "snapshot_and_diff",
+                        "passed": True,
+                        "detail": f"new={new_tree}",
+                    }
+                )
+
+                _persist_round(None, passed=True, new_tree=new_tree, conv_id=conv_id)
+                print(
+                    f"Round {round_name!r} passed for slot {args.slot!r}: "
+                    f"new={new_tree} reports={round_dir}"
+                )
+                return 0
+            except KeyboardInterrupt:
+                return _fail(current_step, "interrupted", exit_code=130, conv_id=conv_id)
+            except Exception as exc:
+                return _fail(current_step, type(exc).__name__, conv_id=conv_id)
+            finally:
+                if is_main_thread and prev_sigterm is not None:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                os.close(round_dir_fd)
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
 
 def _cmd_shell(args: argparse.Namespace, cfg: FleetConfig) -> int:
@@ -2043,6 +2800,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional timeout in seconds for headless runs",
     )
 
+    p_round = sub.add_parser("round", help="Run a full orchestrated coder round")
+    p_round.add_argument("slot")
+    p_round.add_argument("--issue", required=True, help="Issue identifier")
+    p_round.add_argument("--brief", default=None, help="Host brief file path")
+    p_round.add_argument("--reports", required=True, help="Host reports directory outside worktree")
+    p_round.add_argument("--fresh", action="store_true", help="Start a fresh conversation instead of --continue-last")
+    p_round.add_argument("--timeout", type=float, default=3600.0, help="Headless run timeout in seconds (default: 3600)")
+    p_round.add_argument("--mark-reviewed", default=None, help="Mark a passed round as reviewed and advance prev tree")
+
     p_shell = sub.add_parser("shell", help="Open bash shell inside slot container")
     p_shell.add_argument("slot")
 
@@ -2093,7 +2859,7 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     sub = _find_subcommand(raw_argv)
-    if sub is not None and sub[1] == "run":
+    if sub is not None and sub[1] in ("run", "round"):
         run_idx = sub[0]
         tail = raw_argv[run_idx + 1 :]
         if "--" in tail:
@@ -2102,6 +2868,10 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
             after_sep = tail[sep + 1 :]
             args = parser.parse_args(before_sep)
             args.agy_args = after_sep
+            return args
+        if sub[1] == "round":
+            args = parser.parse_args(raw_argv)
+            args.agy_args = []
             return args
         args, unknown = parser.parse_known_args(raw_argv)
         args.agy_args = unknown
@@ -2125,6 +2895,7 @@ def main(argv: list[str] | None = None) -> int:
         "assign": _cmd_assign,
         "unassign": _cmd_unassign,
         "run": _cmd_run,
+        "round": _cmd_round,
         "shell": _cmd_shell,
         "status": _cmd_status,
         "usage": _cmd_usage,

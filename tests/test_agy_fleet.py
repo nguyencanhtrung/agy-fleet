@@ -1250,6 +1250,484 @@ class TestSlotReadiness(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("credentials", failed_names(data))
 
+    def test_verify_ssh_askpass_and_git_config_credential_probes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            wt = root / "wt-a1"
+            _init_git_repo(repo)
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "feat/v-cred", str(wt)], cwd=repo, check=True)
+
+            llmyard_home = root / "llmyard-home"
+            (llmyard_home / "state").mkdir(parents=True)
+            agy_bin = root / "agy"
+            agy_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            cfg_path = root / "fleet.toml"
+            cfg_path.write_text(
+                f'[defaults]\nstate_dir = "{root / "state"}"\n'
+                f'agy_binary = "{agy_bin}"\n'
+                f'llmyard_home = "{llmyard_home}"\n\n'
+                f'[slots.a1]\nworktree = "{wt.resolve()}"\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            proj = compose_project_name(cfg_path)
+            slot_base = fleet_state_dir(cfg) / "slots" / "a1"
+            common_git = (repo / ".git").resolve()
+
+            good_mounts = [
+                {"Type": "volume", "Name": f"{proj}_agy-home-a1", "Destination": "/home/dev", "RW": True},
+                {"Type": "bind", "Source": str(slot_base / "antigravity-cli"), "Destination": "/home/dev/.gemini/antigravity-cli", "RW": True},
+                {"Type": "bind", "Source": str(slot_base / "inbox"), "Destination": "/home/dev/inbox", "RW": False},
+                {"Type": "bind", "Source": str(slot_base / "outbox"), "Destination": "/home/dev/outbox", "RW": True},
+                {"Type": "bind", "Source": str(agy_bin), "Destination": "/usr/local/bin/agy", "RW": False},
+                {"Type": "bind", "Source": str(wt.resolve()), "Destination": str(wt.resolve()), "RW": True},
+                {"Type": "bind", "Source": str(wt.resolve() / ".git"), "Destination": str(wt.resolve() / ".git"), "RW": False},
+                {"Type": "bind", "Source": str(common_git), "Destination": str(common_git), "RW": False},
+                {"Type": "bind", "Source": str(llmyard_home), "Destination": str(llmyard_home), "RW": False},
+            ]
+
+            import io
+            import shutil
+            from contextlib import redirect_stdout
+
+            git_bin = shutil.which("git")
+            pinned_path = f"{Path(git_bin).parent}:/usr/bin:/bin" if git_bin else "/usr/bin:/bin"
+
+            def run_verify_with_home(fake_home: Path, env_list=None, path_override=None):
+                inspect_payload = [{
+                    "State": {"Running": True},
+                    "Config": {"Env": env_list if env_list is not None else ["GIT_OPTIONAL_LOCKS=0"]},
+                    "HostConfig": {"Privileged": False, "CapAdd": None, "Devices": None, "NetworkMode": "bridge", "PidMode": ""},
+                    "Mounts": good_mounts,
+                }]
+                inspect_proc = subprocess.CompletedProcess(["docker"], 0, json.dumps(inspect_payload), "")
+
+                def _fake(cmd, *, capture=False, check=True):
+                    if "inspect" in cmd:
+                        return inspect_proc
+                    if "exec" in cmd:
+                        self.assertIn("/bin/sh", cmd)
+                        probe_env = {
+                            "HOME": str(fake_home),
+                            "XDG_CONFIG_HOME": str(fake_home / ".config"),
+                            "PATH": path_override if path_override is not None else pinned_path,
+                        }
+                        return subprocess.run(
+                            ["/bin/sh", "-c", cli._CRED_PROBE_SCRIPT],
+                            env=probe_env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                buf = io.StringIO()
+                with (
+                    patch.object(cli, "resolve_llmyard_package", return_value=None),
+                    patch.object(cli, "_run", side_effect=_fake),
+                    redirect_stdout(buf),
+                ):
+                    rc = cli._cmd_verify(SimpleNamespace(slot="a1", worktree=str(wt), json=True), cfg)
+                raw = buf.getvalue()
+                return rc, json.loads(raw), raw
+
+            def cred_check(data):
+                return next(c for c in data["checks"] if c["name"] == "credentials")
+
+            # A. Env var families from docker inspect .Config.Env
+            env_cases = [
+                ("SSH_AUTH_SOCK", "/tmp/secret-agent-99.sock", "secret-agent-99"),
+                ("GIT_ASKPASS", "/tmp/secret-git-askpass.sh", "secret-git-askpass"),
+                ("SSH_ASKPASS", "/tmp/secret-ssh-askpass.sh", "secret-ssh-askpass"),
+                ("GIT_SSH_COMMAND", "ssh -i /tmp/secret_ssh_key_val", "secret_ssh_key_val"),
+                ("GIT_SSH", "/tmp/secret-git-ssh.sh", "secret-git-ssh"),
+                ("GIT_CONFIG_COUNT", "1", None),
+                ("GIT_CONFIG_KEY_0", "credential.helper", None),
+                ("GIT_CONFIG_VALUE_0", "secret-store-val", "secret-store-val"),
+                ("GIT_CONFIG_PARAMETERS", "'credential.helper=secret-param-val'", "secret-param-val"),
+                ("GIT_CONFIG_GLOBAL", "/tmp/secret-global-cfg", "secret-global-cfg"),
+                ("GIT_CONFIG_SYSTEM", "/tmp/secret-system-cfg", "secret-system-cfg"),
+            ]
+            for var_name, var_val, secret in env_cases:
+                with self.subTest(env=var_name):
+                    clean_home = root / f"home-env-{var_name}"
+                    clean_home.mkdir()
+                    rc, data, raw = run_verify_with_home(clean_home, env_list=[f"{var_name}={var_val}"])
+                    self.assertEqual(rc, 1)
+                    chk = cred_check(data)
+                    self.assertFalse(chk["passed"])
+                    self.assertIn(f"env:{var_name}", chk["detail"])
+                    if secret:
+                        self.assertNotIn(secret, raw)
+
+            # B. ~/.ssh home probe cases
+            with self.subTest(ssh="pem_key"):
+                h = root / "home-pem"
+                (h / ".ssh").mkdir(parents=True)
+                (h / ".ssh" / "deploy_key").write_text(
+                    "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET_KEY_BODY_XYZ\n-----END OPENSSH PRIVATE KEY-----\n",
+                    encoding="utf-8",
+                )
+                rc, data, raw = run_verify_with_home(h)
+                self.assertEqual(rc, 1)
+                self.assertFalse(cred_check(data)["passed"])
+                self.assertNotIn("SECRET_KEY_BODY_XYZ", raw)
+
+            with self.subTest(ssh="pkcs8_key"):
+                h = root / "home-pkcs8"
+                (h / ".ssh").mkdir(parents=True)
+                (h / ".ssh" / "custom.pem").write_text(
+                    "-----BEGIN PRIVATE KEY-----\nSECRET_PKCS8_BODY\n-----END PRIVATE KEY-----\n",
+                    encoding="utf-8",
+                )
+                rc, data, raw = run_verify_with_home(h)
+                self.assertEqual(rc, 1)
+                self.assertFalse(cred_check(data)["passed"])
+                self.assertNotIn("SECRET_PKCS8_BODY", raw)
+
+            with self.subTest(ssh="non_first_line_pem_key"):
+                h = root / "home-nonfirst"
+                (h / ".ssh").mkdir(parents=True)
+                (h / ".ssh" / "prefixed.key").write_text(
+                    "\n# comment\n-----BEGIN RSA PRIVATE KEY-----\nSECRET_NONFIRST\n-----END RSA PRIVATE KEY-----\n",
+                    encoding="utf-8",
+                )
+                rc, data, raw = run_verify_with_home(h)
+                self.assertEqual(rc, 1)
+                self.assertFalse(cred_check(data)["passed"])
+                self.assertNotIn("SECRET_NONFIRST", raw)
+
+            with self.subTest(ssh="id_without_pub"):
+                h = root / "home-id"
+                (h / ".ssh").mkdir(parents=True)
+                (h / ".ssh" / "id_ed25519").write_text("RAW_ID_SECRET_MATERIAL\n", encoding="utf-8")
+                rc, data, raw = run_verify_with_home(h)
+                self.assertEqual(rc, 1)
+                self.assertFalse(cred_check(data)["passed"])
+                self.assertNotIn("RAW_ID_SECRET_MATERIAL", raw)
+
+            with self.subTest(ssh="subdirectory_key"):
+                h = root / "home-subdir"
+                (h / ".ssh" / "keys").mkdir(parents=True)
+                (h / ".ssh" / "keys" / "gh").write_text(
+                    "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET_SUBDIR_KEY\n-----END OPENSSH PRIVATE KEY-----\n",
+                    encoding="utf-8",
+                )
+                rc, data, raw = run_verify_with_home(h)
+                self.assertEqual(rc, 1)
+                self.assertFalse(cred_check(data)["passed"])
+                self.assertNotIn("SECRET_SUBDIR_KEY", raw)
+
+            with self.subTest(ssh="symlinked_key"):
+                h = root / "home-symlink"
+                (h / ".ssh").mkdir(parents=True)
+                target = root / "outside_key"
+                target.write_text(
+                    "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET_SYMLINK_KEY\n-----END OPENSSH PRIVATE KEY-----\n",
+                    encoding="utf-8",
+                )
+                (h / ".ssh" / "linked_key").symlink_to(target)
+                rc, data, raw = run_verify_with_home(h)
+                self.assertEqual(rc, 1)
+                self.assertFalse(cred_check(data)["passed"])
+                self.assertNotIn("SECRET_SYMLINK_KEY", raw)
+
+            with self.subTest(ssh="symlink_to_fifo_no_hang"):
+                h = root / "home-fifo"
+                (h / ".ssh").mkdir(parents=True)
+                fifo_path = root / "test_fifo"
+                os.mkfifo(fifo_path)
+                (h / ".ssh" / "fifo_link").symlink_to(fifo_path)
+                rc, data, _ = run_verify_with_home(h)
+                self.assertEqual(rc, 1)
+                self.assertFalse(cred_check(data)["passed"])
+                self.assertIn("nonregular", cred_check(data)["detail"])
+
+            with self.subTest(ssh="symlink_to_dev_null"):
+                h = root / "home-devnull"
+                (h / ".ssh").mkdir(parents=True)
+                (h / ".ssh" / "null_link").symlink_to(Path("/dev/null"))
+                rc, data, _ = run_verify_with_home(h)
+                self.assertEqual(rc, 1)
+                self.assertFalse(cred_check(data)["passed"])
+                self.assertIn("nonregular", cred_check(data)["detail"])
+
+            with self.subTest(ssh="unix_socket_in_ssh"):
+                import socket as _socket
+
+                with tempfile.TemporaryDirectory(dir="/tmp", prefix="af_") as sock_tmp:
+                    h = Path(sock_tmp)
+                    (h / ".ssh").mkdir(parents=True)
+                    sock_path = h / ".ssh" / "a.sock"
+                    srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+                    try:
+                        srv.bind(str(sock_path))
+                        rc, data, _ = run_verify_with_home(h)
+                        self.assertEqual(rc, 1)
+                        self.assertFalse(cred_check(data)["passed"])
+                        self.assertIn("nonregular", cred_check(data)["detail"])
+                    finally:
+                        srv.close()
+
+            with self.subTest(ssh="spaces_and_newlines_filename"):
+                h = root / "home-weird-name"
+                (h / ".ssh").mkdir(parents=True)
+                (h / ".ssh" / "my key\nname").write_text(
+                    "-----BEGIN PRIVATE KEY-----\nSECRET_WEIRD_NAME\n-----END PRIVATE KEY-----\n",
+                    encoding="utf-8",
+                )
+                rc, data, raw = run_verify_with_home(h)
+                self.assertEqual(rc, 1)
+                self.assertFalse(cred_check(data)["passed"])
+                self.assertNotIn("SECRET_WEIRD_NAME", raw)
+
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                with self.subTest(ssh="unreadable_file"):
+                    h = root / "home-unreadable-file"
+                    (h / ".ssh").mkdir(parents=True)
+                    key_f = h / ".ssh" / "locked_key"
+                    key_f.write_text("anything\n", encoding="utf-8")
+                    key_f.chmod(0o000)
+                    try:
+                        rc, data, _ = run_verify_with_home(h)
+                        self.assertEqual(rc, 1)
+                        self.assertFalse(cred_check(data)["passed"])
+                    finally:
+                        key_f.chmod(0o600)
+
+                with self.subTest(ssh="unreadable_dir"):
+                    h = root / "home-unreadable-dir"
+                    ssh_d = h / ".ssh"
+                    ssh_d.mkdir(parents=True)
+                    (ssh_d / "known_hosts").write_text("github.com ssh-ed25519 AAAA\n", encoding="utf-8")
+                    ssh_d.chmod(0o000)
+                    try:
+                        rc, data, _ = run_verify_with_home(h)
+                        self.assertEqual(rc, 1)
+                        self.assertFalse(cred_check(data)["passed"])
+                    finally:
+                        ssh_d.chmod(0o700)
+
+            with self.subTest(ssh="known_hosts_config_pub_clean"):
+                h = root / "home-ssh-clean"
+                (h / ".ssh").mkdir(parents=True)
+                (h / ".ssh" / "known_hosts").write_text("github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\n", encoding="utf-8")
+                (h / ".ssh" / "config").write_text("Host github.com\n  User git\n", encoding="utf-8")
+                (h / ".ssh" / "id_ed25519.pub").write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 dev@host\n", encoding="utf-8")
+                rc, data, _ = run_verify_with_home(h)
+                self.assertEqual(rc, 0)
+                self.assertTrue(cred_check(data)["passed"])
+
+            # C. git config probe cases
+            if git_bin:
+                with self.subTest(gitconfig="credential_helper"):
+                    h = root / "home-cred-helper"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text(
+                        "[credential]\n\thelper = !/tmp/secret-helper-script\n",
+                        encoding="utf-8",
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("gitconfig:credential.*", cred_check(data)["detail"])
+                    self.assertNotIn("secret-helper-script", raw)
+
+                with self.subTest(gitconfig="credential_subsection_userinfo_and_space"):
+                    h = root / "home-cred-sub-space"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text(
+                        '[credential "https://u:SECRET_SUB_PASS q@example.com/"]\n\thelper = store\n',
+                        encoding="utf-8",
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("gitconfig:credential.*", cred_check(data)["detail"])
+                    self.assertNotIn("SECRET_SUB_PASS", raw)
+
+                with self.subTest(gitconfig="multiline_value_spoof"):
+                    h = root / "home-multiline"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text(
+                        '[http]\n\tsslVerify = "true\\ncredential.helper=SECRET_MULTILINE"\n',
+                        encoding="utf-8",
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 0)
+                    self.assertTrue(cred_check(data)["passed"])
+                    self.assertNotIn("SECRET_MULTILINE", raw)
+
+                with self.subTest(gitconfig="http_subsection_extraheader"):
+                    h = root / "home-extraheader"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text(
+                        '[http "https://u:SECRET_URL_PASS@github.com/"]\n\textraHeader = Authorization: Bearer SECRET_HDR_TOKEN\n',
+                        encoding="utf-8",
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("gitconfig:http.*.extraheader", cred_check(data)["detail"])
+                    self.assertNotIn("SECRET_HDR_TOKEN", raw)
+                    self.assertNotIn("SECRET_URL_PASS", raw)
+
+                with self.subTest(gitconfig="http_bare_extraheader"):
+                    h = root / "home-bare-extraheader"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text(
+                        "[http]\n\textraHeader = Authorization: Bearer SECRET_BARE_HDR\n",
+                        encoding="utf-8",
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("gitconfig:http.*.extraheader", cred_check(data)["detail"])
+                    self.assertNotIn("SECRET_BARE_HDR", raw)
+
+                with self.subTest(gitconfig="insteadof_userinfo_in_subsection"):
+                    h = root / "home-insteadof-bad"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text(
+                        '[url "https://alice:SECRET_GIT_PASS@github.com/"]\n\tinsteadOf = https://github.com/\n',
+                        encoding="utf-8",
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("insteadof", cred_check(data)["detail"])
+                    self.assertNotIn("SECRET_GIT_PASS", raw)
+
+                with self.subTest(gitconfig="insteadof_userinfo_in_value"):
+                    h = root / "home-insteadof-val-bad"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text(
+                        '[url "https://github.com/"]\n\tinsteadOf = https://alice:SECRET_VAL_PASS@github.com/\n',
+                        encoding="utf-8",
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("insteadof", cred_check(data)["detail"])
+                    self.assertNotIn("SECRET_VAL_PASS", raw)
+
+                with self.subTest(gitconfig="pushinsteadof_userinfo"):
+                    h = root / "home-pushinsteadof-bad"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text(
+                        '[url "https://bob:SECRET_PUSH_PASS@gitlab.com/"]\n\tpushInsteadOf = https://gitlab.com/\n',
+                        encoding="utf-8",
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("pushinsteadof", cred_check(data)["detail"])
+                    self.assertNotIn("SECRET_PUSH_PASS", raw)
+
+                with self.subTest(gitconfig="insteadof_clean"):
+                    h = root / "home-insteadof-clean"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text(
+                        '[url "https://github.com/"]\n\tinsteadOf = gh:\n',
+                        encoding="utf-8",
+                    )
+                    rc, data, _ = run_verify_with_home(h)
+                    self.assertEqual(rc, 0)
+                    self.assertTrue(cred_check(data)["passed"])
+
+                with self.subTest(gitconfig="sslverify_clean"):
+                    h = root / "home-sslverify"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text("[http]\n\tsslVerify = false\n", encoding="utf-8")
+                    rc, data, _ = run_verify_with_home(h)
+                    self.assertEqual(rc, 0)
+                    self.assertTrue(cred_check(data)["passed"])
+
+                with self.subTest(gitconfig="include_path"):
+                    h = root / "home-include"
+                    h.mkdir()
+                    inc_file = h / ".gitconfig.inc"
+                    inc_file.write_text("[credential]\n\thelper = store-secret-via-include\n", encoding="utf-8")
+                    (h / ".gitconfig").write_text(f"[include]\n\tpath = {inc_file}\n", encoding="utf-8")
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("gitconfig:credential.*", cred_check(data)["detail"])
+                    self.assertNotIn("store-secret-via-include", raw)
+
+                with self.subTest(gitconfig="includeIf_conditional"):
+                    h = root / "home-includeif"
+                    h.mkdir()
+                    inc_file = h / ".c.inc"
+                    inc_file.write_text("[credential]\n\thelper = store-secret-cond\n", encoding="utf-8")
+                    (h / ".gitconfig").write_text(
+                        f'[includeIf "hasconfig:remote.*.url:https://github.com/**"]\n\tpath = {inc_file}\n',
+                        encoding="utf-8",
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("gitconfig:includeif.*", cred_check(data)["detail"])
+                    self.assertNotIn("store-secret-cond", raw)
+
+                with self.subTest(gitconfig="core_sshCommand"):
+                    h = root / "home-core-sshcommand"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text(
+                        "[core]\n\tsshCommand = ssh -i /tmp/secret_core_key\n",
+                        encoding="utf-8",
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("gitconfig:core.sshcommand", cred_check(data)["detail"])
+                    self.assertNotIn("secret_core_key", raw)
+
+                with self.subTest(gitconfig="core_askpass"):
+                    h = root / "home-core-askpass"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text(
+                        "[core]\n\taskpass = /tmp/secret-askpass-helper\n",
+                        encoding="utf-8",
+                    )
+                    rc, data, raw = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+                    self.assertIn("gitconfig:core.askpass", cred_check(data)["detail"])
+                    self.assertNotIn("secret-askpass-helper", raw)
+
+                with self.subTest(gitconfig="malformed_fail_closed"):
+                    h = root / "home-bad-gitconfig"
+                    h.mkdir()
+                    (h / ".gitconfig").write_text("[broken\n", encoding="utf-8")
+                    rc, data, _ = run_verify_with_home(h)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(cred_check(data)["passed"])
+
+            with self.subTest(gitconfig="git_missing_skips"):
+                h = root / "home-nogit"
+                h.mkdir()
+                (h / ".gitconfig").write_text("[credential]\n\thelper = store\n", encoding="utf-8")
+                empty_bin = root / "empty-bin"
+                empty_bin.mkdir()
+                rc, data, _ = run_verify_with_home(h, path_override=str(empty_bin))
+                self.assertEqual(rc, 0)
+                self.assertTrue(cred_check(data)["passed"])
+
+            with self.subTest(gitconfig="git_rc1_with_stderr_fails_closed"):
+                h = root / "home-shim-fail"
+                h.mkdir()
+                shim_bin = root / "shim-bin"
+                shim_bin.mkdir()
+                fake_git = shim_bin / "git"
+                fake_git.write_text("#!/bin/sh\necho 'mise: git not installed' >&2\nexit 1\n", encoding="utf-8")
+                fake_git.chmod(0o755)
+                rc, data, _ = run_verify_with_home(h, path_override=f"{shim_bin}:/usr/bin:/bin")
+                self.assertEqual(rc, 1)
+                self.assertFalse(cred_check(data)["passed"])
+
 
 class TestHeadlessRuns(unittest.TestCase):
     def _setup_verified_slot(self, root: Path):

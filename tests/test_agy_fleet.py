@@ -206,7 +206,7 @@ class TestNetworkSubnet(unittest.TestCase):
 
     def test_invalid_subnet_rejected_at_load(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            for bad in ("10.200.1.5/24", "not-a-net", "10.200.1.1", "10.200.1.0/30", "fd00::/64"):
+            for bad in ("10.200.1.5/24", "not-a-net", "10.200.1.1", "10.200.1.0/30", "fd00::/64", "", "0.0.0.0/0", "8.8.8.0/24"):
                 with self.assertRaisesRegex(ValueError, "network_subnet"):
                     load_config(self._cfg(Path(tmp), f'network_subnet = "{bad}"'))
 

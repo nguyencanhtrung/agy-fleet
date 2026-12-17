@@ -290,18 +290,18 @@ def load_config(path: Path) -> FleetConfig:
         cpus=d_raw.get("cpus", 2),
         memory=str(d_raw.get("memory", "4g")),
         network_subnet=(
-            str(d_raw["network_subnet"]) if d_raw.get("network_subnet") else None
+            str(d_raw["network_subnet"]) if "network_subnet" in d_raw else None
         ),
     )
-    if defaults.network_subnet:
-        # ponytail: IPv4 CIDR, /29 or wider (gateway + a few slots); no IPv6, no slot-count math
+    if defaults.network_subnet is not None:
+        # ponytail: private IPv4 CIDR, /29 or wider (gateway + a few slots); no IPv6, no slot-count math
         try:
             net = ipaddress.IPv4Network(defaults.network_subnet)
         except ValueError as exc:
             raise ValueError(f"Invalid [defaults] network_subnet: {exc}") from None
-        if "/" not in defaults.network_subnet or net.prefixlen > 29:
+        if "/" not in defaults.network_subnet or net.prefixlen > 29 or not net.is_private:
             raise ValueError(
-                "Invalid [defaults] network_subnet: use an IPv4 CIDR of /29 or wider,"
+                "Invalid [defaults] network_subnet: use a private IPv4 CIDR of /29 or wider,"
                 f" e.g. 10.200.1.0/24 (got {defaults.network_subnet!r})"
             )
         defaults.network_subnet = str(net)  # canonical a.b.c.d/nn for compose

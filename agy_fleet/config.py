@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Iterator
 
 SLOT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+RFC1918 = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 
 
 @dataclass
@@ -294,14 +295,16 @@ def load_config(path: Path) -> FleetConfig:
         ),
     )
     if defaults.network_subnet is not None:
-        # ponytail: private IPv4 CIDR, /29 or wider (gateway + a few slots); no IPv6, no slot-count math
+        # ponytail: RFC 1918 IPv4 CIDR, /29 or wider (gateway + a few slots); no IPv6, no slot-count math
         try:
             net = ipaddress.IPv4Network(defaults.network_subnet)
         except ValueError as exc:
             raise ValueError(f"Invalid [defaults] network_subnet: {exc}") from None
-        if "/" not in defaults.network_subnet or net.prefixlen > 29 or not net.is_private:
+        if "/" not in defaults.network_subnet or net.prefixlen > 29 or not any(
+            net.subnet_of(ipaddress.IPv4Network(r)) for r in RFC1918
+        ):
             raise ValueError(
-                "Invalid [defaults] network_subnet: use a private IPv4 CIDR of /29 or wider,"
+                "Invalid [defaults] network_subnet: use an RFC 1918 IPv4 CIDR of /29 or wider,"
                 f" e.g. 10.200.1.0/24 (got {defaults.network_subnet!r})"
             )
         defaults.network_subnet = str(net)  # canonical a.b.c.d/nn for compose

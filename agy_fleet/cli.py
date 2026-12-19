@@ -2132,7 +2132,6 @@ DEFAULT_REVIEWER_ARGV = [
     "dontAsk",
     "--allowedTools",
     "Read Grep Glob",
-    "--no-session-persistence",
     "--output-format",
     "json",
 ]

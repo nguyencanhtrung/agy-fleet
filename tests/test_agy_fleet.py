@@ -4357,6 +4357,9 @@ class TestReviewAndReleaseCommands(unittest.TestCase):
             self.assertEqual(rc1, 1)
             cmd1, kw1 = seen_calls[-1]
             self.assertEqual(cmd1[:-1], cli.DEFAULT_REVIEWER_ARGV)
+            # The transcript must stay on disk for usage tools, in a new session.
+            for flag in ("--no-session-persistence", "--continue", "--resume", "-c", "-r"):
+                self.assertNotIn(flag, cmd1)
             self.assertEqual(Path(kw1["cwd"]).resolve(), wt.resolve())
             self.assertEqual(kw1["stdin"], subprocess.DEVNULL)
             self.assertTrue(kw1.get("start_new_session"))

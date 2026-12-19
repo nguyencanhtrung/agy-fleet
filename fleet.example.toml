@@ -28,4 +28,4 @@ git_identity = "agy-a2 <agy-a2@users.noreply.github.com>"
 
 # Optional override for `agy-fleet review` (replaces default claude argv)
 # [reviewer]
-# argv = ["claude", "-p", "--model", "claude-opus-5-5", "--effort", "high", "--permission-mode", "dontAsk", "--allowedTools", "Read Grep Glob", "--no-session-persistence", "--output-format", "json"]
+# argv = ["claude", "-p", "--model", "claude-opus-5-5", "--effort", "high", "--permission-mode", "dontAsk", "--allowedTools", "Read Grep Glob", "--output-format", "json"]
